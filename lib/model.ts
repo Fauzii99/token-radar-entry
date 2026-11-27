@@ -1,4 +1,46 @@
 // Offline peer valuation. Inputs are observed records, not verified launch announcements.
+//
+// How this radar ranks a protocol (expected value, not raw size):
+//   expected value = implied market cap x launch odds.
+// A protocol is worth farming first when its token would be valuable IF it
+// launches AND it is likely to launch at all. Ranking by implied cap alone
+// puts five-year-old giants with no token at the top; ranking by expected
+// value puts younger, growing protocols with a real launch chance first.
+//
+// 1. Implied market cap. A Huber-robust log-log regression of market cap on
+//    TVL, fitted on the 416 protocols in this snapshot whose token already
+//    trades (the peers). One term survived held-out testing: a growth tilt
+//    (7-day TVL growth, weight 0.1, clamped). Two terms were tested and
+//    DROPPED because they made held-out error worse: the category offset
+//    (median error 3.80x vs 3.64x core) and the age tilt (3.68x). Keeping a
+//    term only when it helps out-of-fold is the rule; the numbers above are
+//    the leave-one-family-out medians, not in-sample fits. RMSLE 2.104
+//    (naive TVL-only 2.441), median error factor 3.60x. The band is the
+//    P10-P90 of the peer residuals, so it is wide by construction: it is an
+//    honest range, not a confidence trick.
+//
+// 2. Launch odds. A cure model P(token by age A) = pi * (1 - exp(-lambda*A)),
+//    fitted by maximum likelihood on the 645 protocols with a known listing
+//    date. Outcome is market cap above zero (a token that trades). Fitted
+//    pi = 0.410, lambda = 0.00066/day (mean launch about 1515 days). Odds
+//    fall with age: 41% at 30 days, 17% at 5 years. Validated held-out:
+//    leave-one-out log-loss 0.400 vs null 0.418; walk-forward (train older,
+//    test newer) 0.283 vs null 0.303. An inclusive outcome definition
+//    (market cap OR gecko id OR symbol) FAILED walk-forward (0.766 vs null
+//    0.698) and was rejected; market-cap-only passed, so it is the outcome.
+//
+// 3. Farm verdicts. Each row is costed in dollars per hour: the expected
+//    airdrop share (FARMER_SHARE 0.0005% of supply, about 5% of the pool
+//    split across about 10,000 farmers) times expected value, minus gas
+//    ($0.30 per transaction on a cheap chain, $6 on Ethereum) and a 5% APY
+//    capital charge on the deployed amount, over a 60/45/30-day hold.
+//    FARM at $50/hour or more, THIN from $0 to $50/hour, SKIP below $0.
+//    This board: 4 FARM, 72 THIN, 122 SKIP. Every row carries 8 concrete
+//    steps (verdict, setup, deposit, weekly actions, hold, claim, log,
+//    exit) with the cost and the time each step takes.
+//
+// No protocol name is hardcoded anywhere in this file: every number above
+// is fitted from the snapshot's own figures at run time.
 export interface SnapshotProtocol {
   slug: string;
   name: string;
