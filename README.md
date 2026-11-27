@@ -6,22 +6,32 @@
 
 A token-launch radar for pre-token protocols. It reads the sealed 758-row DefiLlama snapshot, fits a
 category-level log-log regression of market cap against TVL with empirical-Bayes-style shrinkage toward
-the pooled curve (k = 4 pseudo-peers), and ranks the 198 kept protocols by an **implied market-cap proxy**.
+the pooled curve (k = 4 pseudo-peers), fits launch odds from the peers' own record with a cure model,
+and ranks the 198 kept protocols by an **expected value: implied market cap times launch odds**.
 Every number is an estimate from those ten observed fields and nothing else: no FDV, no fees, no revenue,
 no users, and no claim that a protocol will or will not launch a token.
 
 ## What it does
 
-- **Board** — 198 rows with implied proxy, out-of-fold P10–P90 band, whole multiple of TVL, observed TVL,
-  7-day TVL change, tracking age, peer count, confidence and a value tag. Sortable on every numeric column
-  with shift-click multi-key sorting, filterable by category, chain, confidence and value tag.
+- **Board** — 198 rows ranked by expected value, with launch odds, implied market cap, observed TVL and
+  a costed farm verdict (FARM / THIN / SKIP with net $/hour after gas and capital charge). Sortable on
+  every numeric column with shift-click multi-key sorting, filterable by category, chain and verdict.
+- **Launch odds** — a cure model: a fraction pi of protocols ever launch, and a launcher launches at a
+  constant hazard per day. Odds are the posterior P(ever launches | tokenless at age), so they fall with
+  age: 41% at 30 days to 17% at five years. Validated held-out: leave-one-out log-loss 0.400 against a
+  constant-rate null 0.418, and walk-forward 0.283 against null 0.303.
+- **Value terms, tested held-out** — each term (category offset, growth tilt, age tilt) was fitted and
+  tested on leave-one-family-out folds before it was kept or dropped. Kept: 1 of 3 (growth tilt only).
+  Category and age tilts were dropped: they worsen the median error factor.
 - **Detail drawer** for every row — the arithmetic behind the number (pooled curve multiple → category
-  offset → seven-day and tracking-age tilts → product), the nearest observed peers, the residual band drawn
-  on a log axis, and a 10-step farm plan.
-- **Proof panel** — the real leave-one-out cross-validation: 128 folds refit without the target, compared
-  against naive category multiples on RMSLE, MdAPE and the fraction of predictions within a factor of two.
-  The model wins on all three (2.124 vs 2.441 RMSLE), and the board says plainly that only 33% of
-  predictions land within 2x.
+  offset → growth tilt → implied cap → launch odds → expected value), the nearest observed peers, the
+  residual band drawn on a log axis, and a costed 8-step farm plan with a verdict.
+- **Live tokens** — the 416 protocols whose token already trades, top 24 by market cap, shown apart and
+  never mixed into the ranked board.
+- **Ledger** — all 758 protocols accounted for: 198 ranked + 144 excluded (one reason each) + 416 live.
+- **Proof panel** — the real leave-one-out cross-validation and the term-test table, with the odds
+  validation beside it. The model wins on RMSLE against naive (2.104 vs 2.441), and the board states
+  its median error factor (3.60x) plainly in the methodology.
 
 ## Run it
 

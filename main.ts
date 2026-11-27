@@ -102,11 +102,27 @@ function run() {
     rmSync(stage, { recursive: true, force: true });
   }
   const v = radar.validation;
+  const t = radar.term_tests;
+  const o = radar.odds_validation;
   process.stdout.write(JSON.stringify({
     rows: build.rows.length,
     counts: radar.counts,
-    validation: { n: v.n, rmsle: v.rmsle, naive_rmsle: v.naive_rmsle, untilted_rmsle: v.core_only_rmsle, within_2x: v.within_2x },
-    top: build.rows.slice(0, 5).map(r => ({ slug: r.slug, implied_value_usd: r.implied_value_usd })),
+    ledger: radar.ledger,
+    validation: { n: v.n, rmsle: v.rmsle, naive_rmsle: v.naive_rmsle, untilted_rmsle: v.core_only_rmsle, within_2x: v.within_2x, median_ratio: v.median_ratio },
+    terms: {
+      kept: t.kept, kept_count: t.kept_count + '/' + t.total_terms,
+      core: t.core,
+      category: t.category, growth: t.growth, age: t.age,
+    },
+    odds: {
+      pi: o.pi, lambda_per_day: o.lambda_per_day, n: o.n,
+      in_sample_nll: o.in_sample_nll, null_nll: o.null_nll,
+      loo_logloss: o.loo_logloss, loo_null_logloss: o.loo_null_logloss,
+      wf_logloss: o.walk_forward_logloss, wf_null_logloss: o.walk_forward_null_logloss,
+      wf_train: o.walk_forward_train, wf_test: o.walk_forward_test,
+    },
+    top: build.rows.slice(0, 5).map(r => ({ slug: r.slug, ev_usd: r.implied_value_usd, mcap_usd: r.implied_mcap_usd, odds: r.launch_odds, verdict: r.farm_verdict })),
+    verdicts: radar.counts.verdicts,
     artifacts: { dashboard_files: pages.length, screenshots: shots.length },
   }, null, 2) + '\n');
 }
