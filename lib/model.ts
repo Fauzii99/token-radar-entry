@@ -96,7 +96,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v9';
+export const MODEL_VERSION = 'Radar expected-value v10';
 export const SHRINK_K = 32;
 // Hinge knot for the size curve: log mcap = a + b*x + c*max(0, x - log knot),
 // x = log(TVL). The kink at $50M TVL is the measured pick (LOO 3.311 / WF
@@ -415,15 +415,15 @@ function fitCategoryPi(rows: Array<{ age: number; hasToken: boolean; category: s
   return out;
 }
 export function fitOdds(snapshot: Snapshot): OddsFit {
-  // The outcome is a market cap: a token that records a positive market cap is a real launch.
-  // A CoinGecko id without a market cap is not counted as a launch, because the snapshot
-  // carries no value for it, and the mcap outcome is the one that validates walk-forward
-  // (the inclusive definition does not -- see validateOdds).
+  // V10 VARIANT A: the outcome is INCLUSIVE (mcap OR gecko OR symbol).
+  // This is the trade-off under test: it raises the top-5 posterior odds toward
+  // top-1's range, but it FAILS walk-forward log-loss vs the overall-rate null
+  // (0.766 vs 0.698) -- see research-v10-odds-20261127.md. NOT the v9 outcome.
   const rows: Array<{ age: number; hasToken: boolean; category: string }> = [];
   for (const p of snapshot.protocols) {
     const age = trackingAge(snapshot, p);
     if (age === null) continue;
-    rows.push({ age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0, category: categoryOf(p) });
+    rows.push({ age, hasToken: recordsToken(p), category: categoryOf(p) });
   }
   const fit = fitOddsFit(rows);
   const rate = rows.filter(r => r.hasToken).length / rows.length;
@@ -447,7 +447,7 @@ export function validateOdds(snapshot: Snapshot, fit: OddsFit) {
   for (const p of snapshot.protocols) {
     const age = trackingAge(snapshot, p);
     if (age === null) continue;
-    rows.push({ slug: p.slug, age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0, listed: p.listed_at, category: categoryOf(p) });
+    rows.push({ slug: p.slug, age, hasToken: recordsToken(p), listed: p.listed_at, category: categoryOf(p) });
   }
   const rate = fit.null_rate;
   const logloss = (pred: number, actual: boolean) => {
