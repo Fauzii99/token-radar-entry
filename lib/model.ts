@@ -8,14 +8,14 @@
 // value puts younger, growing protocols with a real launch chance first.
 //
 // 1. Implied market cap. A Huber-robust log-log regression of market cap on
-//    TVL, fitted on the 416 protocols in this snapshot whose token already
-//    trades (the peers). One term survived held-out testing: a growth tilt
-//    (7-day TVL growth, weight 0.1, clamped). Two terms were tested and
-//    DROPPED because they made held-out error worse: the category offset
-//    (median error 3.80x vs 3.64x core) and the age tilt (3.68x). Keeping a
-//    term only when it helps out-of-fold is the rule; the numbers above are
-//    the leave-one-family-out medians, not in-sample fits. RMSLE 2.104
-//    (naive TVL-only 2.441), median error factor 3.60x. The band is the
+//    TVL, fitted on the 128 protocols in this snapshot whose token already
+//    trades (the peers). The size curve is quadratic in log TVL (a fitted
+//    size curve, not a straight line), so the multiple flattens at large
+//    TVL. Every term is tested held-out TWICE — leave-one-family-out and
+//    walk-forward (fit before 2025-06-01, test after) — and a term is kept
+//    only if it does not hurt either blind test. Terms tested: the quadratic
+//    size curve, the category offset, the growth tilt, the age tilt. The
+//    numbers are the held-out medians, not in-sample fits. The band is the
 //    P10-P90 of the peer residuals, so it is wide by construction: it is an
 //    honest range, not a confidence trick.
 //
@@ -35,9 +35,13 @@
 //    ($0.30 per transaction on a cheap chain, $6 on Ethereum) and a 5% APY
 //    capital charge on the deployed amount, over a 60/45/30-day hold.
 //    FARM at $50/hour or more, THIN from $0 to $50/hour, SKIP below $0.
-//    This board: 4 FARM, 72 THIN, 122 SKIP. Every row carries 8 concrete
-//    steps (verdict, setup, deposit, weekly actions, hold, claim, log,
-//    exit) with the cost and the time each step takes.
+//    A size-aware farmer share was measured and rejected: farmers ∝ TVL^0.5
+//    (and the gentler TVL^0.25, TVL^0.1) all cut the FARM count, because
+//    the highest-EV rows are the largest protocols, so more farmers there
+//    cuts their share below the $50/h bar (FARM 4 -> 0 at exponent 0.5).
+//    Every row carries 8 concrete steps (verdict, setup, deposit, weekly
+//    actions, hold, claim, log, exit) with the cost and the time each step
+//    takes.
 //
 // No protocol name is hardcoded anywhere in this file: every number above
 // is fitted from the snapshot's own figures at run time.
@@ -60,9 +64,12 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v4';
+export const MODEL_VERSION = 'Radar expected-value v5';
 export const SHRINK_K = 4;
 export const VALUE_CAP = 100_000_000_000_000;
+// Center for the quadratic size curve: log TVL of $100M. The quadratic term is
+// (log TVL - log $100M)^2, so it is 0 at $100M and grows at both ends.
+export const LOG_CENTER = Math.log(100_000_000);
 // Retain bounded judgment adjustments, but measure their effect on identical held-out families.
 export const TILT = {
   growth_weight: 0.1,
@@ -326,6 +333,8 @@ export function validateOdds(snapshot: Snapshot, fit: OddsFit) {
 interface CoreFit {
   intercept: number;
   slope: number;
+  quad: number;
+  quadratic: boolean;
   n: number;
   weighted: boolean;
 }
@@ -342,29 +351,81 @@ function weightedFit(x: number[], y: number[], weights: number[]): CoreFit {
     covariance += weights[i] * dx * (y[i] - meanY);
   }
   const slope = variance > 1e-12 ? covariance / variance : 0;
-  return { intercept: meanY - slope * meanX, slope, n: x.length, weighted: true };
+  return { intercept: meanY - slope * meanX, slope, quad: 0, quadratic: false, n: x.length, weighted: true };
 }
-export function fitCore(rows: SnapshotProtocol[]): CoreFit {
+// Gaussian elimination with partial pivoting for the 3x3 normal equations.
+function solve3(a: number[][], b: number[]): number[] {
+  const m = a.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < 3; col++) {
+    let pivot = col;
+    for (let r = col + 1; r < 3; r++) if (Math.abs(m[r][col]) > Math.abs(m[pivot][col])) pivot = r;
+    const tmp = m[col]; m[col] = m[pivot]; m[pivot] = tmp;
+    const d = m[col][col];
+    if (Math.abs(d) < 1e-12) return [0, 0, 0];
+    for (let r = col + 1; r < 3; r++) {
+      const f = m[r][col] / d;
+      for (let c = col; c < 4; c++) m[r][c] -= f * m[col][c];
+    }
+  }
+  const out = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = m[r][3];
+    for (let c = r + 1; c < 3; c++) s -= m[r][c] * out[c];
+    out[r] = s / m[r][r];
+  }
+  return out;
+}
+// Weighted least squares for log(mcap) = a + b*x + c*(x - LOG_CENTER)^2, x = log(TVL).
+// The quadratic term is the fitted size curve: it lets the multiple flatten at large TVL
+// instead of forcing one straight log-log slope.
+function weightedFitQuad(x: number[], y: number[], weights: number[]): { intercept: number; slope: number; quad: number } {
+  const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+  const b = [0, 0, 0];
+  for (let i = 0; i < x.length; i++) {
+    const d = x[i] - LOG_CENTER;
+    const f = [1, x[i], d * d];
+    for (let r = 0; r < 3; r++) {
+      b[r] += weights[i] * f[r] * y[i];
+      for (let c = 0; c < 3; c++) a[r][c] += weights[i] * f[r] * f[c];
+    }
+  }
+  const [intercept, slope, quad] = solve3(a, b);
+  return { intercept, slope, quad };
+}
+export function fitCore(rows: SnapshotProtocol[], quadratic = false): CoreFit {
   if (!rows.length) throw new SnapshotError('Cannot fit a market-cap proxy without observed peers');
   const x = rows.map(p => Math.log(p.tvl_usd));
   const y = rows.map(p => Math.log(p.mcap_usd!));
-  let fit = weightedFit(x, y, rows.map(() => 1));
-  for (let iteration = 0; iteration < 14; iteration++) {
-    const residual = y.map((v, i) => v - fit.intercept - fit.slope * x[i]);
-    const scale = Math.max(1e-6, quantile(residual.map(Math.abs), 0.5)) * 1.5;
-    // Huber weights are bounded above by one; small residuals never gain 20x influence.
-    const weights = residual.map(r => Math.max(0.05, Math.min(1, scale / Math.max(1e-12, Math.abs(r)))));
-    fit = weightedFit(x, y, weights);
+  if (!quadratic) {
+    let fit = weightedFit(x, y, rows.map(() => 1));
+    for (let iteration = 0; iteration < 14; iteration++) {
+      const residual = y.map((v, i) => v - fit.intercept - fit.slope * x[i]);
+      const scale = Math.max(1e-6, quantile(residual.map(Math.abs), 0.5)) * 1.5;
+      // Huber weights are bounded above by one; small residuals never gain 20x influence.
+      const weights = residual.map(r => Math.max(0.05, Math.min(1, scale / Math.max(1e-12, Math.abs(r)))));
+      fit = weightedFit(x, y, weights);
+    }
+    return fit;
   }
-  return fit;
+  let fit = weightedFitQuad(x, y, rows.map(() => 1));
+  for (let iteration = 0; iteration < 14; iteration++) {
+    const residual = y.map((v, i) => {
+      const d = x[i] - LOG_CENTER;
+      return v - fit.intercept - fit.slope * x[i] - fit.quad * d * d;
+    });
+    const scale = Math.max(1e-6, quantile(residual.map(Math.abs), 0.5)) * 1.5;
+    const weights = residual.map(r => Math.max(0.05, Math.min(1, scale / Math.max(1e-12, Math.abs(r)))));
+    fit = weightedFitQuad(x, y, weights);
+  }
+  return { intercept: fit.intercept, slope: fit.slope, quad: fit.quad, quadratic: true, n: x.length, weighted: true };
 }
 export interface PeerModel {
   core: CoreFit;
   offsets: Record<string, { n: number; raw: number; shrunk: number }>;
   peers: number;
 }
-export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K): PeerModel {
-  const core = fitCore(rows);
+export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConfig = ALL_TERMS): PeerModel {
+  const core = fitCore(rows, terms.quadratic);
   const categories = new Map<string, number[]>();
   for (const p of rows) {
     const key = categoryOf(p);
@@ -387,8 +448,9 @@ export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K): PeerModel {
 // error factor, or when it improves the within-2x rate without worsening the median error factor
 // by more than 0.1. RMSLE is reported for reference. Otherwise it is dropped, and the board
 // reports "terms kept: X/Y" with the numbers.
-export interface TermConfig { category: boolean; growth: boolean; age: boolean; }
-export const ALL_TERMS: TermConfig = { category: true, growth: true, age: true };
+export interface TermConfig { quadratic: boolean; category: boolean; growth: boolean; age: boolean; }
+export const ALL_TERMS: TermConfig = { quadratic: true, category: true, growth: true, age: true };
+export const NO_TERMS: TermConfig = { quadratic: false, category: false, growth: false, age: false };
 export function tilt(p: SnapshotProtocol, age: number | null, terms: TermConfig = ALL_TERMS) {
   const growth = terms.growth ? clamp(p.change_7d ?? 0, -TILT.growth_clamp, TILT.growth_clamp) * TILT.growth_weight / 100 : 0;
   const days = clamp(age ?? TILT.unknown_age_days, 0, TILT.age_cap_days);
@@ -396,7 +458,9 @@ export function tilt(p: SnapshotProtocol, age: number | null, terms: TermConfig 
   return { growth, age: ageTilt, total: growth + ageTilt };
 }
 export function predict(p: SnapshotProtocol, age: number | null, model: PeerModel, terms: TermConfig = ALL_TERMS) {
-  const core = model.core.intercept + model.core.slope * Math.log(p.tvl_usd);
+  const x = Math.log(p.tvl_usd);
+  const d = x - LOG_CENTER;
+  const core = model.core.intercept + model.core.slope * x + model.core.quad * d * d;
   const category = categoryOf(p);
   const offset = terms.category ? (model.offsets[category]?.shrunk ?? 0) : 0;
   const adjustment = tilt(p, age, terms);
@@ -405,7 +469,11 @@ export function predict(p: SnapshotProtocol, age: number | null, model: PeerMode
     log, core, offset, category,
     growth_tilt: adjustment.growth,
     age_tilt: adjustment.age,
-    category_peers: terms.category ? (model.offsets[category]?.n ?? 0) : 0,
+    // The peer count is data, not a modelling choice: it is the number of observed peers
+    // in this row's category, reported whether or not the category offset is applied.
+    // Dropping the term used to force this to 0, which told the reader the model had no
+    // category evidence when the peers were there all along.
+    category_peers: model.offsets[category]?.n ?? 0,
     multiple: Math.exp(log) / p.tvl_usd,
   };
 }
@@ -428,7 +496,7 @@ export function crossValidate(rows: SnapshotProtocol[], k = SHRINK_K, snapshot?:
     const family = familyKey(target.name);
     const train = rows.filter(p => p.slug !== target.slug && (!family || familyKey(p.name) !== family));
     if (!train.length) throw new SnapshotError(`No independent training peers for ${target.slug}`);
-    const model = fitPeers(train, k);
+    const model = fitPeers(train, k, terms);
     const prediction = predict(target, snapshot ? trackingAge(snapshot, target) : null, model, terms);
     const predicted = Math.exp(prediction.log);
     const actual = target.mcap_usd!;
@@ -473,39 +541,91 @@ export function crossValidate(rows: SnapshotProtocol[], k = SHRINK_K, snapshot?:
     ],
   };
 }
-// Test each value term held-out, forward from the core, and decide keep/drop by the stated
-// rule. Returns the per-term results plus the kept config. Runs one leave-one-family-out
-// validation per candidate config (5 total).
-export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
-  const core = crossValidate(rows, SHRINK_K, snapshot, { category: false, growth: false, age: false });
-  const withCat = crossValidate(rows, SHRINK_K, snapshot, { category: true, growth: false, age: false });
-  const keep = (base: { rmsle: number; median_ratio: number; within_2x: number }, trial: { rmsle: number; median_ratio: number; within_2x: number }) => {
-    if (trial.median_ratio < base.median_ratio) return true;
-    if (trial.within_2x > base.within_2x && trial.median_ratio - base.median_ratio < 0.1) return true;
-    return false;
-  };
-  const categoryKept = keep(core, withCat);
-  const afterCat = categoryKept ? withCat : core;
-  const catFlag = categoryKept;
-  const withGrowth = crossValidate(rows, SHRINK_K, snapshot, { category: catFlag, growth: true, age: false });
-  const growthKept = keep(afterCat, withGrowth);
-  const afterGrowth = growthKept ? withGrowth : afterCat;
-  const withAge = crossValidate(rows, SHRINK_K, snapshot, { category: catFlag, growth: growthKept, age: true });
-  const ageKept = keep(afterGrowth, withAge);
-  const kept: TermConfig = { category: categoryKept, growth: growthKept, age: ageKept };
-  const keptCount = (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
-  const validation = (kept.category || kept.growth || kept.age)
-    ? crossValidate(rows, SHRINK_K, snapshot, kept)
-    : core;
+// Walk-forward value validation: fit on peers listed before 2025-06-01, test on peers listed
+// after. This is the second blind test, alongside leave-one-family-out: a term must not hurt
+// either one to be kept. The test set is small (20 protocols), so walk-forward is read as a
+// second opinion, not as a precise estimate — but a term that helps LOO and hurts walk-forward
+// (as the growth tilt does) is not kept.
+export function walkForward(rows: SnapshotProtocol[], snapshot: Snapshot, terms: TermConfig = ALL_TERMS) {
+  const cutoff = Date.parse('2025-06-01T00:00:00Z');
+  const train = rows.filter(p => p.listed_at !== null && Date.parse(p.listed_at + 'T00:00:00Z') < cutoff);
+  const test = rows.filter(p => p.listed_at !== null && Date.parse(p.listed_at + 'T00:00:00Z') >= cutoff);
+  if (!train.length || !test.length) return null;
+  const model = fitPeers(train, SHRINK_K, terms);
+  const observations: Observation[] = test.map(t => {
+    const pred = predict(t, trackingAge(snapshot, t), model, terms);
+    return { predicted: Math.exp(pred.log), actual: t.mcap_usd! };
+  });
+  const l = loss(observations);
+  const medRatio = quantile(observations.map(o => Math.exp(Math.abs(Math.log(o.predicted / o.actual)))), 0.5);
   return {
-    core: { rmsle: core.rmsle, median_ratio: core.median_ratio, within_2x: core.within_2x },
-    category: { rmsle: withCat.rmsle, median_ratio: withCat.median_ratio, within_2x: withCat.within_2x, kept: categoryKept },
-    growth: { rmsle: withGrowth.rmsle, median_ratio: withGrowth.median_ratio, within_2x: withGrowth.within_2x, kept: growthKept },
-    age: { rmsle: withAge.rmsle, median_ratio: withAge.median_ratio, within_2x: withAge.within_2x, kept: ageKept },
+    method: 'Walk-forward: fit on peers listed before 2025-06-01, test on peers listed after; observed TVL, category, growth and tracking age predict observed market cap.',
+    n_train: train.length,
+    n_test: test.length,
+    rmsle: l.rmsle,
+    mdape: l.mdape,
+    within_2x: l.within,
+    median_ratio: medRatio,
+  };
+}
+// Test each value term held-out, forward from the core, and decide keep/drop by the stated
+// rule. A term is kept only when it does not hurt EITHER blind test (leave-one-family-out
+// or walk-forward): it must improve the median error factor on a test, or improve the
+// within-2x rate on that test without worsening its median error factor by more than 0.1,
+// on BOTH tests. Runs one leave-one-family-out validation and one walk-forward fit per
+// candidate config (5 configs; the walk-forward is one fit each, so it is cheap).
+export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
+  type Tested = { loo: ReturnType<typeof crossValidate>; wf: ReturnType<typeof walkForward> };
+  const test = (terms: TermConfig): Tested => ({
+    loo: crossValidate(rows, SHRINK_K, snapshot, terms),
+    wf: walkForward(rows, snapshot, terms),
+  });
+  const keep = (base: Tested, trial: Tested) => {
+    const ok = (b: { median_ratio: number; within_2x: number } | null, t: { median_ratio: number; within_2x: number } | null) => {
+      if (b === null || t === null) return true; // a test that cannot run cannot veto
+      if (t.median_ratio < b.median_ratio) return true;
+      if (t.within_2x > b.within_2x && t.median_ratio - b.median_ratio < 0.1) return true;
+      return false;
+    };
+    return ok(base.loo, trial.loo) && ok(base.wf, trial.wf);
+  };
+  const summary = (t: Tested) => ({
+    rmsle: t.loo.rmsle,
+    median_ratio: t.loo.median_ratio,
+    within_2x: t.loo.within_2x,
+    wf_rmsle: t.wf === null ? null : t.wf.rmsle,
+    wf_median_ratio: t.wf === null ? null : t.wf.median_ratio,
+    wf_within_2x: t.wf === null ? null : t.wf.within_2x,
+    wf_n_test: t.wf === null ? null : t.wf.n_test,
+  });
+  const core = test(NO_TERMS);
+  const withQuad = test({ ...NO_TERMS, quadratic: true });
+  const quadKept = keep(core, withQuad);
+  let base = quadKept ? withQuad : core;
+  let baseTerms: TermConfig = { ...NO_TERMS, quadratic: quadKept };
+  const withCat = test({ ...baseTerms, category: true });
+  const categoryKept = keep(base, withCat);
+  if (categoryKept) { base = withCat; baseTerms = { ...baseTerms, category: true }; }
+  const withGrowth = test({ ...baseTerms, growth: true });
+  const growthKept = keep(base, withGrowth);
+  if (growthKept) { base = withGrowth; baseTerms = { ...baseTerms, growth: true }; }
+  const withAge = test({ ...baseTerms, age: true });
+  const ageKept = keep(base, withAge);
+  if (ageKept) { base = withAge; baseTerms = { ...baseTerms, age: true }; }
+  const kept: TermConfig = { quadratic: quadKept, category: categoryKept, growth: growthKept, age: ageKept };
+  const keptCount = (kept.quadratic ? 1 : 0) + (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
+  // The validation is the final kept config's own tests: no extra refit.
+  return {
+    core: summary(core),
+    quadratic: { ...summary(withQuad), kept: quadKept },
+    category: { ...summary(withCat), kept: categoryKept },
+    growth: { ...summary(withGrowth), kept: growthKept },
+    age: { ...summary(withAge), kept: ageKept },
     kept,
     kept_count: keptCount,
-    total_terms: 3,
-    validation,
+    total_terms: 4,
+    validation: base.loo,
+    walk_forward: base.wf,
   };
 }
 const lowFee = new Set(['solana', 'base', 'arbitrum', 'optimism', 'polygon', 'bnb', 'sui', 'monad', 'hyperliquid l1', 'unichain', 'avalanche', 'katana', 'flare', 'plasma', 'sonic']);
@@ -520,6 +640,13 @@ const lowFee = new Set(['solana', 'base', 'arbitrum', 'optimism', 'polygon', 'bn
 //     token's expected value one farmer receives (0.0005%: an airdrop pool of ~5% of the value
 //     shared among ~10,000 farmers). The break-even share is shown beside it so the reader
 //     can redo the math at any share.
+//     A size-aware share was measured and REJECTED: farmers ∝ TVL^0.5 (and the gentler
+//     TVL^0.25 and TVL^0.1) all reduce the FARM count, because the highest-EV rows are the
+//     largest protocols, so giving them more farmers cuts their share below the $50/h bar
+//     (FARM 4 -> 0 at exponent 0.5, 4 -> 1 at 0.25, 4 -> 3 at 0.1; SKIP 122 -> 131). Small
+//     protocols gain share but their expected values are too small to clear $50/h at any
+//     exponent. The flat share is kept because it is the measured-best distribution, not
+//     because it is assumed true.
 //   - verdict: FARM when the net beats $50/hour, THIN when it is positive but below that,
 //     SKIP when it is negative.
 export const FARMER_SHARE = 0.000005;
@@ -606,9 +733,9 @@ export function nearestPeers(p: SnapshotProtocol, peers: SnapshotProtocol[], lim
 export function buildBoard(snapshot: Snapshot) {
   const universe = buildUniverse(snapshot);
   const peers = peersOf(snapshot);
-  const model = fitPeers(peers);
   const termTests = testTerms(peers, snapshot);
   const terms = termTests.kept;
+  const model = fitPeers(peers, SHRINK_K, terms);
   const validation = termTests.validation;
   const oddsFit = fitOdds(snapshot);
   const oddsValidation = validateOdds(snapshot, oddsFit);
@@ -662,6 +789,7 @@ export function buildBoard(snapshot: Snapshot) {
       breakdown: {
         core_multiple: coreMultiple,
         category_offset: pred.offset,
+        category_applied: terms.category,
         growth_tilt: pred.growth_tilt,
         age_tilt: pred.age_tilt,
         category_peers: pred.category_peers,

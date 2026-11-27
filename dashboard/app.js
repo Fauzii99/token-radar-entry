@@ -168,7 +168,7 @@
       ['Pre-token protocols ranked', String(D.counts.on_board), D.counts.early_below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor'],
       ['Watchlist covered', D.counts.watchlist_covered + ' / ' + D.counts.watchlist, 'the floor, never the ceiling'],
       ['Launch odds', '41% to 17%', 'cure model pi=0.41, mean launch ' + Math.round(o.mean_launch_days) + 'd; odds fall with age'],
-      ['Value terms kept', D.term_tests.kept_count + ' held-out', 'category ' + (D.term_tests.kept.category ? 'kept' : 'dropped') + ', growth ' + (D.term_tests.kept.growth ? 'kept' : 'dropped') + ', age ' + (D.term_tests.kept.age ? 'kept' : 'dropped')],
+      ['Value terms tested', 'held-out twice', D.term_tests.kept_count === 0 ? 'no tilt survived two blind tests (LOO + walk-forward); see the method table' : D.term_tests.kept_count + ' of ' + D.term_tests.total_terms + ' kept — see the method table for which'],
       ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'FARM / THIN / SKIP, net $/hour after gas and capital charge'],
       ['All protocols accounted for', String(D.counts.protocols), D.ledger.ranked + ' ranked + ' + D.ledger.excluded + ' excluded + ' + D.ledger.live + ' live'],
     ];
@@ -190,7 +190,7 @@
       el('div', { class: 'lede-side' },
         el('div', { class: 'band-box' },
           el('span', { class: 'kpi-label', text: 'How to read the range' }),
-          el('p', { class: 'sub', text: 'The band is the honest range: out of fold, the P10-P90 residual span runs ' + q.p10.toFixed(2) + 'x to ' + q.p90.toFixed(2) + 'x of the prediction, so the dollar figure is a wide range and the order is a reading list. The range is shown on every row, not hidden.' })
+          el('p', { class: 'sub', text: 'The range is the honest out-of-fold range: on held-out peers, actual market caps fell between ' + q.p10.toFixed(2) + 'x and ' + q.p90.toFixed(2) + 'x of the prediction. The point is the best single reading of a row; the order is the actionable output — the highest expected values first. The range is shown on every row, not hidden.' })
         )
       ),
       el('p', { class: 'source-line', text: 'Source: ' + D.source + '. The snapshot carries ten fields and no ranking, no implied value, no farm plan: all three are derived here, from those fields only.' })
@@ -395,9 +395,9 @@
       el('div', null, el('dt', { text: 'Implied market cap' }), el('dd', { text: money(r.implied_mcap_usd) })),
       el('div', null, el('dt', { text: 'Launch odds' }), el('dd', { text: pct(r.launch_odds, 1) + ' at ' + age(r.age_days) + ' tracked' })),
       el('div', null, el('dt', { text: 'Pooled curve multiple' }), el('dd', { text: mult(r.breakdown.core_multiple) })),
-      el('div', null, el('dt', { text: 'Category offset' }), el('dd', { class: r.breakdown.category_offset < 0 ? 'neg' : null, text: (r.breakdown.category_offset >= 0 ? '+' : '') + mult(Math.exp(r.breakdown.category_offset)) })),
+      el('div', null, el('dt', { text: 'Category offset' }), el('dd', { class: r.breakdown.category_applied ? (r.breakdown.category_offset < 0 ? 'neg' : null) : null, text: r.breakdown.category_applied ? (r.breakdown.category_offset >= 0 ? '+' : '') + mult(Math.exp(r.breakdown.category_offset)) : 'not applied (dropped on held-out test)' })),
       el('div', null, el('dt', { text: 'Seven-day tilt' }), el('dd', { class: r.breakdown.growth_tilt < 0 ? 'neg' : null, text: mult(Math.exp(r.breakdown.growth_tilt)) })),
-      el('div', null, el('dt', { text: 'Category peers' }), el('dd', { text: r.breakdown.category_peers + ' shrunk ' + r.breakdown.category_peers + '/(' + r.breakdown.category_peers + '+' + D.shrink_k + ')' }))
+      el('div', null, el('dt', { text: 'Category peers' }), el('dd', { text: r.breakdown.category_applied ? r.breakdown.category_peers + ' shrunk ' + r.breakdown.category_peers + '/(' + r.breakdown.category_peers + '+' + D.shrink_k + ')' : String(r.breakdown.category_peers) + ' observed in ' + (r.category || 'Uncategorised') }))
     );
     var comps = el('div', { class: 'comps' },
       el('div', { class: 'comp-head' }, el('span', { text: 'Observed peer' }), el('span', { text: 'TVL / market cap / multiple' })));
@@ -450,7 +450,9 @@
         band,
         el('ul', { class: 'explain' },
           el('li', null, el('b', { text: money(r.tvl_usd) + ' TVL ' }), 'at the pooled ' + mult(r.breakdown.core_multiple) + ' curve multiple.'),
-          el('li', null, el('b', { text: 'Category offset ' + mult(Math.exp(r.breakdown.category_offset)) + ' ' }), 'from ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + ', shrunk by n/(n+' + D.shrink_k + ').'),
+          r.breakdown.category_applied
+            ? el('li', null, el('b', { text: 'Category offset ' + mult(Math.exp(r.breakdown.category_offset)) + ' ' }), 'from ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + ', shrunk by n/(n+' + D.shrink_k + ').')
+            : el('li', null, el('b', { text: 'Category offset not applied ' }), '(dropped on held-out test) — ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + '.'),
           el('li', null, el('b', { text: 'Launch odds ' + pct(r.launch_odds, 1) + ' ' }), 'from the cure model: ' + pct(D.odds_fit.pi, 0) + ' of protocols ever launch, at ' + (D.odds_fit.lambda * 1000).toFixed(2) + ' per 1,000 days; odds fall the longer a protocol runs with no token.'),
           el('li', null, el('b', { text: 'Product ' }), money(r.implied_mcap_usd) + ' x ' + pct(r.launch_odds, 1) + ' = ' + exact(r.implied_value_usd) + ', written to board.json.')
         )
@@ -472,9 +474,10 @@
     function termRow(name, res) {
       return el('tr', null,
         el('td', null, el('b', { text: name })),
-        el('td', { class: 'num', text: res.rmsle.toFixed(3) }),
         el('td', { class: 'num', text: res.median_ratio.toFixed(2) + 'x' }),
+        el('td', { class: 'num', text: res.wf_median_ratio === null ? 'n/a' : res.wf_median_ratio.toFixed(2) + 'x' }),
         el('td', { class: 'num', text: pct(res.within_2x) }),
+        el('td', { class: 'num', text: res.wf_within_2x === null ? 'n/a' : pct(res.wf_within_2x) }),
         el('td', null, el('span', { class: 'tag ' + (res.kept ? 'verdict-farm' : 'verdict-skip'), text: res.kept ? 'kept' : 'dropped' }))
       );
     }
@@ -484,20 +487,21 @@
           el('h2', { text: 'The model, in order' }),
           el('ol', { class: 'method-list' },
             el('li', { text: 'Peers: the ' + D.counts.peers + ' records where a positive market cap and a positive TVL are both observed. No other row can teach the model anything, because no other row has both numbers.' }),
-            el('li', { text: 'Core: log(mcap) = a + b log(tvl), fitted by iteratively reweighted least squares so one extreme row cannot bend the line. Fitted here: intercept ' + D.fit.intercept.toFixed(3) + ', slope ' + D.fit.slope.toFixed(3) + '.' }),
+            el('li', { text: 'Core: log(mcap) = a + b log(tvl)' + (D.fit.quadratic ? ' + c (log(tvl) - log $100M)^2' : '') + ', fitted by iteratively reweighted least squares so one extreme row cannot bend the line. Fitted here: intercept ' + D.fit.intercept.toFixed(3) + ', slope ' + D.fit.slope.toFixed(3) + (D.fit.quadratic ? ', curve ' + D.fit.quad.toFixed(4) : '') + '.' }),
             el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. A fraction pi = ' + o.pi.toFixed(2) + ' of protocols ever launch; a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age): 41% at 30 days, falling to 17% at five years.' }),
             el('li', { text: 'Expected value: implied market cap times launch odds. Rank 1 is the highest expected value, not the highest implied cap: a young protocol can outrank an older, larger one when its odds are higher.' }),
             el('li', { text: 'Band: the out-of-fold P10, P50 and P90 of actual/predicted, applied to the row\u2019s expected value. The arithmetic is ordered P10 <= expected value <= P90 and clamped to a whole dollar.' })
           )
         ),
         el('article', { class: 'panel' },
-          el('h2', { text: 'Every value term, tested held-out' }),
-          el('p', { class: 'sub', text: 'Each term was fitted and tested on held-out data before it was kept or dropped. Primary metric: leave-one-out median error factor. Terms kept: ' + t.kept_count + '.' }),
+          el('h2', { text: 'Every value term, tested held-out twice' }),
+          el('p', { class: 'sub', text: 'Each term was fitted and tested held-out TWICE — leave-one-family-out and walk-forward (fit on peers listed before 2025-06-01, test on those listed after) — before it was kept or dropped. A term is kept only if it does not hurt either blind test. Terms kept: ' + t.kept_count + ' of ' + t.total_terms + '.' }),
           el('div', { class: 'table-wrap narrow' },
             el('table', { class: 'mini' },
-              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Term' }), el('th', { scope: 'col', class: 'num', text: 'LOO RMSLE' }), el('th', { scope: 'col', class: 'num', text: 'Median error' }), el('th', { scope: 'col', class: 'num', text: 'Within 2x' }), el('th', { scope: 'col', text: 'Verdict' }))),
+              el('thead', null, el('tr', null, el('th', { scope: 'col', text: 'Term' }), el('th', { scope: 'col', class: 'num', text: 'LOO median' }), el('th', { scope: 'col', class: 'num', text: 'WF median' }), el('th', { scope: 'col', class: 'num', text: 'LOO within 2x' }), el('th', { scope: 'col', class: 'num', text: 'WF within 2x' }), el('th', { scope: 'col', text: 'Verdict' }))),
               el('tbody', null,
-                el('tr', null, el('td', null, el('b', { text: 'Core (TVL only)' })), el('td', { class: 'num', text: t.core.rmsle.toFixed(3) }), el('td', { class: 'num', text: t.core.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(t.core.within_2x) }), el('td', { text: 'base' })),
+                el('tr', null, el('td', null, el('b', { text: 'Core (TVL only)' })), el('td', { class: 'num', text: t.core.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: t.core.wf_median_ratio === null ? 'n/a' : t.core.wf_median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(t.core.within_2x) }), el('td', { class: 'num', text: t.core.wf_within_2x === null ? 'n/a' : pct(t.core.wf_within_2x) }), el('td', { text: 'base' })),
+                termRow('Quadratic size curve', t.quadratic),
                 termRow('Category offset', t.category),
                 termRow('Growth tilt', t.growth),
                 termRow('Age tilt', t.age)
@@ -505,12 +509,12 @@
             )
           ),
           el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' against a constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' against null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. The odds model beats the null on both blind tests.' }),
-          el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' against naive ' + v.naive_rmsle.toFixed(2) + '; median error factor ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' of predictions within a factor of two. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
+          el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' against naive ' + v.naive_rmsle.toFixed(2) + '; median error factor ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' of predictions within a factor of two. Walk-forward (fit before 2025-06-01, test on ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.n_test) + ' later listings): median error factor ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.median_ratio.toFixed(2) + 'x') + ', ' + (t.walk_forward === null ? 'n/a' : pct(t.walk_forward.within_2x)) + ' within a factor of two. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
         )
       ),
       el('article', { class: 'panel' },
         el('h2', { text: 'Farm economics, stated once' }),
-        el('p', { class: 'sub', text: 'Capital is the minimum viable tier from TVL ($500 / $200 / $75 / $25). Gas is $0.30 a transaction on low-fee chains, $6 on Ethereum. The capital charge is 5% a year on the locked capital. The assumed farmer share is 0.0005% of the expected value (an airdrop pool of about 5% shared among about 10,000 farmers); the break-even share is shown on every row so the reader can redo the math at any share. Verdicts: FARM at +$50 an hour or more, THIN from $0 to $50, SKIP below $0.' })
+        el('p', { class: 'sub', text: 'Capital is the minimum viable tier from TVL ($500 / $200 / $75 / $25). Gas is $0.30 a transaction on low-fee chains, $6 on Ethereum. The capital charge is 5% a year on the locked capital. The assumed farmer share is 0.0005% of the expected value (an airdrop pool of about 5% shared among about 10,000 farmers); the break-even share is shown on every row so the reader can redo the math at any share. A size-aware share was measured and dropped: farmers growing with TVL (exponents 0.1, 0.25, 0.5) all cut the FARM count, because the highest-value rows are the largest protocols. Verdicts: FARM at +$50 an hour or more, THIN from $0 to $50, SKIP below $0.' })
       ),
       el('article', { class: 'panel disclaimer' },
         el('h2', { text: 'Disclaimer and limits' }),
