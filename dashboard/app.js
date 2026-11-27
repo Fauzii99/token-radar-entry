@@ -15,7 +15,6 @@
     if (st === 'light' || st === 'dark') state.theme = st;
   } catch (e) { /* file:// may refuse storage */ }
 
-  // ------------------------------------------------------------ format
   function money(n) {
     if (n === null || n === undefined || !isFinite(n)) return 'n/a';
     var a = Math.abs(n);
@@ -55,7 +54,6 @@
     return node;
   }
 
-  // ------------------------------------------------------------ integrity
   // The page never trusts its own copy blindly: the counts it prints are recomputed from the
   // rows, and a mismatch is shown instead of hidden. This is the cover self-check.
   var checks = [];
@@ -84,7 +82,6 @@
     try { window.localStorage.setItem('radar-theme', state.theme); } catch (e) { /* fine */ }
   }
 
-  // ------------------------------------------------------------ filtering
   var CATEGORIES = Array.from(new Set(D.rows.map(function (r) { return r.category || 'Uncategorised'; }))).sort();
   var CHAINS = Array.from(new Set(D.rows.reduce(function (a, r) { return a.concat(r.chains); }, []))).sort();
   function haystack(r) {
@@ -133,7 +130,6 @@
     render();
   }
 
-  // ------------------------------------------------------------ sections
   function header() {
     var themeBtn = el('button', { class: 'ghost', type: 'button', 'aria-label': 'Switch between dark and light', onclick: function () { state.theme = state.theme === 'dark' ? 'light' : 'dark'; applyTheme(); render(); } }, state.theme === 'dark' ? 'Light theme' : 'Dark theme');
     return el('header', { class: 'top' },
@@ -175,7 +171,7 @@
       ['Top expected value', money(top.implied_value_usd), '#' + top.rank + ' ' + top.name + ' - implied ' + money(top.implied_mcap_usd) + ' x ' + pct(top.launch_odds, 1) + ' odds'],
       ['Pre-token protocols ranked', String(D.counts.on_board), D.counts.early_below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor'],
       ['Watchlist covered', D.counts.watchlist_covered + ' / ' + D.counts.watchlist, 'the floor, never the ceiling'],
-      ['Launch odds', o.category_pi.label, 'pi by category, mean launch ' + Math.round(o.mean_launch_days) + 'd'],
+      ['Launch odds', o.category_pi.label, 'pi, one global value, mean launch ' + Math.round(o.mean_launch_days) + 'd'],
       ['Value terms tested', 'held-out twice', D.term_tests.kept_count === 0 ? 'none kept — see the method table' : D.term_tests.kept_count + ' of ' + D.term_tests.total_terms + ' kept — see the method table'],
       ['LOO error by band', br[0], 'five bands; top rows ' + br[1]],
       ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'net $/hour after gas and capital charge'],
@@ -379,6 +375,7 @@
     for (var i = 0; i < D.rows.length; i++) if (D.rows[i].slug === state.open) r = D.rows[i];
     if (!r) return null;
     var T = D.term_tests;
+    var pA = r.breakdown.odds_pi * (1 - Math.exp(-D.odds_fit.lambda * r.age_days));
     var hm = function (x) { return mult(x.median_ratio) + '/' + mult(x.wf_median_ratio); };
     var lo = Math.log10(Math.max(1, r.band.p10)) - 1;
     var hi = Math.log10(Math.max(10, r.band.p90)) + 1;
@@ -452,8 +449,8 @@
       body.appendChild(el('section', { class: 'plan-summary' },
         el('h3', null, el('span', { class: 'tag ' + vcls, text: r.farm_verdict }), ' ' + r.name + ' · ' + (r.farm_net_per_hour_usd >= 0 ? '+' : '') + '$' + r.farm_net_per_hour_usd.toFixed(2) + ' per hour'),
         el('p', { class: 'sub', text: 'Expected value ' + money(r.implied_value_usd) + ' · observed TVL ' + money(r.tvl_usd) + ' · break-even share ' + (r.farm_breakeven_share * 100).toFixed(4) + '% · farm cost $' + r.farm_cost_usd.toFixed(2) + ' over ' + r.farm_hours.toFixed(1) + ' hours.' }),
-        el('p', { class: 'sub', text: 'A 4% T-Bill on the same $' + r.farm_capital_usd + ' for ' + r.farm_hold_days + ' days returns $' + (r.farm_capital_usd * 0.04 * r.farm_hold_days / 365).toFixed(2) + '; this plan nets $' + (r.farm_net_per_hour_usd * r.farm_hours).toFixed(2) + '. Fees stay covered while odds stay above ' + pct(r.farm_cost_usd / (r.implied_mcap_usd * D.farmer_share), 1) + ' (now ' + pct(r.launch_odds, 0) + ').' }),
-        el('p', { class: 'sub', text: 'All costs are planning assumptions at the stated farmer share (0.0005% of expected value). No observed token, eligibility or reward is established by this snapshot.' })
+        el('p', { class: 'sub', text: 'A 4% T-Bill on the same $' + r.farm_capital_usd + ' for ' + r.farm_hold_days + ' days returns $' + (r.farm_capital_usd * 0.04 * r.farm_hold_days / 365).toFixed(2) + '; this plan nets $' + (r.farm_net_per_hour_usd * r.farm_hours).toFixed(2) + '. Fees stay covered while odds stay above ' + pct(r.farm_cost_usd / (r.implied_mcap_usd * D.drop_share * r.farm_capital_usd / (r.tvl_usd + r.farm_capital_usd)), 1) + ' (now ' + pct(r.launch_odds, 0) + ').' }),
+        el('p', { class: 'sub', text: 'All costs are planning assumptions at a 7% drop share on a 0.02%-of-TVL deposit. No observed token, eligibility or reward is established by this snapshot.' })
       ));
       body.appendChild(el('ol', { class: 'steps plan-grid' }, r.farm_steps.map(function (text) {
         return el('li', null, el('span', { text: text }));
@@ -482,7 +479,7 @@
           r.breakdown.category_applied
             ? el('li', null, el('b', { text: 'Category offset ' + mult(Math.exp(r.breakdown.category_offset)) + ' ' }), 'from ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + ', shrunk by n/(n+' + D.shrink_k + ').')
             : el('li', null, el('b', { text: 'Category offset not applied ' }), '(dropped on held-out test) — ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + '.'),
-          el('li', null, el('b', { text: 'Launch odds ' + pct(r.launch_odds, 1) + ' ' }), 'category pi ' + pct(r.breakdown.odds_pi, 0) + ' for ' + (r.category || 'Uncategorised') + ', at ' + (D.odds_fit.lambda * 1000).toFixed(2) + ' per 1,000 days; odds fall with age.'),
+          el('li', null, el('b', { text: 'Launch odds ' + pct(r.launch_odds, 1) + ' ' }), 'global pi ' + pct(r.breakdown.odds_pi, 0) + ' (cat-pi not kept) for ' + (r.category || 'Uncategorised') + ', at ' + (D.odds_fit.lambda * 1000).toFixed(2) + ' per 1,000 days; odds fall with age (' + pct(r.breakdown.odds_pi, 0) + '-' + pct(pA, 0) + ')/(1-' + pct(pA, 0) + ').'),
           el('li', null, el('b', { text: 'Product ' }), money(r.implied_mcap_usd) + ' x ' + pct(r.launch_odds, 1) + ' = ' + exact(r.implied_value_usd) + ', written to board.json.'),
           el('li', null, el('b', { text: 'Held-out (LOO/WF) ' }), 'hinge ' + hm(T.hinge) + ', category ' + hm(T.category) + '; tested, not used: growth ' + hm(T.growth) + ', age ' + hm(T.age) + '.')
         )
@@ -564,7 +561,7 @@
             el('li', { text: 'Peers: the ' + D.counts.peers + ' records where a positive market cap and a positive TVL are both observed. No other row can teach the model anything.' }),
             el('li', { text: 'Core: log(mcap) = a + b log(tvl)' + (D.fit.hinge ? ' + c max(0, log(tvl) - log $50M)' : '') + ', fitted by iteratively reweighted least squares so one extreme row cannot bend the line. Fitted here: intercept ' + D.fit.intercept.toFixed(3) + ', slope below ' + D.fit.slope.toFixed(3) + (D.fit.hinge ? ', kink ' + D.fit.kink.toFixed(3) + ', slope above ' + (D.fit.slope + D.fit.kink).toFixed(3) : '') + '.' }),
             el('li', { text: 'Fit set and slope: peers with multiple outside [0.001x, 10x] are excluded from the fit (' + D.fit.clean_excluded + ' of ' + D.counts.peers + ') — a round-number outlier rule; they stay in every evaluation. A shrunk category slope on log TVL is fitted for the ' + D.fit.cat_slope_categories + ' categories with 8+ peers.' }),
-            el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. Pi varies by category (' + o.category_pi.label + ', shrunk n/(n+16)) around ' + o.pi.toFixed(2) + '; a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age) and fall with age.' }),
+            el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. Pi is one global ' + o.pi.toFixed(2) + ' (per-category pi tested, not kept); a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age) and fall with age.' }),
             el('li', { text: 'Expected value: implied cap times launch odds. Rank 1 is the highest expected value, not the highest implied cap: a young protocol can outrank an older, larger one when its odds are higher.' }),
             el('li', { text: 'Band: the out-of-fold P10, P50 and P90 of actual/predicted for the row\u2019s own TVL band, applied to its expected value. The global band is wider; the top rows sit in narrower bands.' })
           )
@@ -585,7 +582,7 @@
               )
             )
           ),
-          el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' (global cure ' + o.global.loo_logloss.toFixed(3) + ') vs constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' vs null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. Beats null and global cure on both tests.' }),
+          el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' (global cure ' + o.global.loo_logloss.toFixed(3) + ') vs constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' vs null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. Brier beats the null on both (LOO ' + o.loo_brier.toFixed(3) + ' vs ' + o.loo_null_brier.toFixed(3) + ', WF ' + o.walk_forward_brier.toFixed(3) + ' vs ' + o.walk_forward_null_brier.toFixed(3) + ').' }),
           el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' vs naive ' + v.naive_rmsle.toFixed(2) + '; median error ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' within 2x. Walk-forward (fit before 2025-06-01, test on ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.n_test) + ' later listings): median ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.median_ratio.toFixed(2) + 'x') + ', ' + (t.walk_forward === null ? 'n/a' : pct(t.walk_forward.within_2x)) + ' within 2x. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
         )
       ),
@@ -598,7 +595,7 @@
       ),
       el('article', { class: 'panel' },
         el('h2', { text: 'Farm economics, stated once' }),
-        el('p', { class: 'sub', text: 'Capital is the minimum tier from TVL ($500 / $200 / $75 / $25). Gas is priced on the cheapest chain the protocol supports ($0.30 a transaction on low-fee chains, $6 on Ethereum); bridging cost to it is not modelled. Capital charge is 5% a year. Farmer share is 0.0005% of expected value (about 5% of it shared among about 10,000 farmers); break-even share is on every row. Verdicts: FARM at +$25 an hour or more, THIN $0 to $25, SKIP below $0. $25 an hour is a part-time farmer\u2019s hurdle (about a $50,000 full-time wage); the bar is a judgment call, and the net $/hour on every row lets the reader re-cut at any bar.' })
+        el('p', { class: 'sub', text: 'Capital is the deposit, 0.02% of TVL. Gas is priced on the cheapest chain the protocol supports ($0.30 a transaction on low-fee chains, $6 on Ethereum); bridging cost to it is not modelled. Capital charge is 5% a year. Drop = expected value x 7% x deposit / (TVL + deposit); break-even share is on every row. Verdicts: FARM at +$25 an hour or more, THIN $0 to $25, SKIP below $0. $25 an hour is a part-time farmer\u2019s hurdle (about a $50,000 full-time wage); the bar is a judgment call, and the net $/hour on every row lets the reader re-cut at any bar.' })
       ),
       el('article', { class: 'panel disclaimer' },
         el('h2', { text: 'Disclaimer and limits' }),
