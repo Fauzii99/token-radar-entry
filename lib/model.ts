@@ -102,7 +102,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v11';
+export const MODEL_VERSION = 'Radar expected-value v12';
 export const SHRINK_K = 32;
 // Hinge knot for the size curve: log mcap = a + b*x + c*max(0, x - log knot),
 // x = log(TVL). The kink at $50M TVL is the measured pick (LOO 3.311 / WF
@@ -496,13 +496,18 @@ export function validateOdds(snapshot: Snapshot, fit: OddsFit) {
   const trainWf = rows.filter(r => r.listed !== null && Date.parse(r.listed + 'T00:00:00Z') < cutoff);
   const testWf = rows.filter(r => r.listed !== null && Date.parse(r.listed + 'T00:00:00Z') >= cutoff);
   let wf = 0, wfCat = 0, wfWeib = 0, wfNull = 0;
-  let wfBrier = 0, wfNullBrier = 0;
+  let wfBrier = 0, wfNullBrier = 0, wfTrainNull = 0;
   if (trainWf.length && testWf.length) {
     const f = fitOddsFit(trainWf);
     const w = fitWeibullFit(trainWf);
+    // The honest walk-forward null: the token rate of the TRAIN set only.
+    // The overall-rate null (fit.null_rate) leaks test info — the test rate
+    // is 0.336 against a train rate of 0.611 — so the dashboard prints both.
+    const trainRate = trainWf.filter(r => r.hasToken).length / trainWf.length;
     for (const t of testWf) {
       wf += logloss(cureP(t.age, f.pi, f.lambda), t.hasToken);
       wfNull += logloss(rate, t.hasToken);
+      wfTrainNull += logloss(trainRate, t.hasToken);
       wfBrier += brier(cureP(t.age, f.pi, f.lambda), t.hasToken);
       wfNullBrier += brier(rate, t.hasToken);
       const catTrain = trainWf.filter(r => r.category === t.category);
@@ -559,6 +564,7 @@ export function validateOdds(snapshot: Snapshot, fit: OddsFit) {
     walk_forward_test: wfN,
     walk_forward_logloss: chosenWf,
     walk_forward_null_logloss: wfN ? wfNull / wfN : null,
+    walk_forward_train_null_logloss: wfN ? wfTrainNull / wfN : null,
     walk_forward_brier: wfN ? wfBrier / wfN : null,
     walk_forward_null_brier: wfN ? wfNullBrier / wfN : null,
     global: { loo_logloss: looGlobal, walk_forward_logloss: wfGlobal },
@@ -1039,21 +1045,28 @@ const lowFee = new Set(['solana', 'base', 'arbitrum', 'optimism', 'polygon', 'bn
 //     the steps do not include a bridge, and the method text says so;
 //   - transactions: 1 setup + 1 weekly action + 1 claim;
 //   - capital charge: 5% APY on the locked capital for the hold period (opportunity cost);
-//   - expected airdrop: VARIANT (v11 Rank 3): deposit-proportional, mirroring
-//     top-1's arithmetic — drop = expected value x DROP_SHARE (7% airdrop pool)
-//     x deposit / (TVL + deposit), where deposit = 0.02% of TVL. The deposit IS
-//     the locked capital, so the capital charge is on it too: a large TVL needs
-//     a large deposit, and the charge eats the drop — that is what makes the
-//     verdicts selective instead of all-FARM at the top. The flat farmer share
-//     (0.0005% of EV) is replaced, not supplemented.
-//   - verdict: FARM when the net beats $25/hour, THIN when it is positive but below that,
-//     SKIP when it is negative. $25/hour is a part-time farmer's hurdle (about a $50,000
-//     full-time-equivalent wage), not a top-decile wage; the bar is a judgment call,
-//     stated in the code and the method text, and the net $/hour on every row lets the
-//     reader re-cut the verdicts at any bar.
+//   - expected airdrop: deposit-proportional, mirroring top-1's arithmetic —
+//     drop = expected value x DROP_SHARE (7% airdrop pool) x deposit /
+//     (TVL + deposit), where deposit = min(0.02% of TVL, $10,000). The cap is
+//     what stops a large TVL from demanding a half-million-dollar deposit
+//     (v11's uncapped deposit made the top rows SKIP at -$688/hour on the
+//     capital charge alone). The flat farmer share (0.0005% of EV) is
+//     replaced, not supplemented.
+//   - net: drop minus gas ONLY. No capital charge is subtracted: the 4%
+//     T-Bill return on the same deposit over the hold is the FARM benchmark,
+//     not a cost (subtracting a 5% charge and then comparing the net against
+//     a full 4% T-Bill return double-counts the opportunity cost — v11's
+//     double-count, fixed here).
+//   - verdict: FARM when the net beats the T-Bill AND the net beats $25/hour,
+//     THIN when the net is positive but below either bar, SKIP when it is
+//     negative. $25/hour is a part-time farmer's hurdle (about a $50,000
+//     full-time-equivalent wage), not a top-decile wage; the bar is a judgment
+//     call, stated in the code and the method text, and the net $/hour on
+//     every row lets the reader re-cut the verdicts at any bar.
 export const FARMER_SHARE = 0.000005;
 export const DROP_SHARE = 0.07;
 export const DEPOSIT_SHARE_OF_TVL = 0.0002;
+export const DEPOSIT_CAP_USD = 10000;
 export const CAPITAL_CHARGE_APY = 0.05;
 export const FARM_HOURLY_USD = 25;
 export function holdDaysFor(age: number | null): number {
@@ -1079,48 +1092,49 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: numbe
   const weeks = Math.max(1, Math.ceil(hold / 7));
   const txs = 2 + weeks;
   const gas = tier.gas_per_tx_usd * txs;
-  // VARIANT (v11 Rank 3): the deposit is 0.02% of TVL and IS the locked capital.
-  const deposit = p.tvl_usd * DEPOSIT_SHARE_OF_TVL;
-  const capitalCharge = deposit * CAPITAL_CHARGE_APY * hold / 365;
-  const cost = gas + capitalCharge;
+  // v12 Rank 1: the deposit is min(0.02% of TVL, $10,000); net = drop - gas
+  // ONLY (no capital charge subtracted); the 4% T-Bill return on the same
+  // deposit over the hold is the verdict BENCHMARK. FARM iff net beats the
+  // T-Bill AND net/h >= $25; THIN iff net/h >= $0; else SKIP.
+  const deposit = Math.min(p.tvl_usd * DEPOSIT_SHARE_OF_TVL, DEPOSIT_CAP_USD);
+  const capitalCharge = 0;
+  const cost = gas;
   const hours = 0.25 + weeks * (10 / 60) + 10 / 60 + 5 / 60;
   const expectedAirdrop = ev * DROP_SHARE * deposit / (p.tvl_usd + deposit);
+  const tbill = deposit * 0.04 * hold / 365;
   const net = expectedAirdrop - cost;
   const netPerHour = net / hours;
   const breakevenShare = ev > 0 ? cost / ev : 1;
-  const verdict = netPerHour >= FARM_HOURLY_USD ? 'FARM' : netPerHour >= 0 ? 'THIN' : 'SKIP';
+  const verdict = net > tbill && netPerHour >= FARM_HOURLY_USD ? 'FARM' : netPerHour >= 0 ? 'THIN' : 'SKIP';
   return {
     verdict, net_per_hour_usd: netPerHour, breakeven_share: breakevenShare,
     cost_usd: cost, gas_usd: gas, capital_charge_usd: capitalCharge, hours,
-    capital_usd: deposit, hold_days: hold, transactions: txs,
+    capital_usd: deposit, hold_days: hold, transactions: txs, tbill_usd: tbill,
     gas_per_tx_usd: tier.gas_per_tx_usd, expected_airdrop_usd: expectedAirdrop,
   };
 }
 export type FarmVerdict = ReturnType<typeof farmEconomics>['verdict'];
-// Net by drop share x deposit: the same farm economics re-cut at three
-// farmer shares (0.0002% / 0.0005% / 0.001% of expected value) and four
-// deposits ($25 / $75 / $200 / $500). Net = implied cap x odds x share -
-// (gas + deposit x 5% APY x hold/365). The chosen cell is the row's own
-// assumed share (0.0005%) at its own capital tier. Computed here, in the
-// model, so the dashboard only renders it.
-export const MATRIX_SHARES = [0.000002, 0.000005, 0.00001];
-export const MATRIX_DEPOSITS = [25, 75, 200, 500];
-export function farmMatrix(impliedMcap: number, odds: number, econ: ReturnType<typeof farmEconomics>) {
+// Net by drop share x deposit: the same farm economics re-cut at three drop
+// shares (3.5% / 7% / 14%) and four deposits ($1k / $3k / $10k / $30k).
+// Net = implied cap x odds x share x deposit / (TVL + deposit) - gas — the
+// same deposit-proportional drop as the row's own economics, so the chosen
+// cell (7% x the row's own deposit) reproduces the row's net exactly. No
+// capital charge in the cells: the T-Bill is the verdict benchmark, not a
+// cost. Computed here, in the model, so the dashboard only renders it.
+export const MATRIX_SHARES = [0.035, 0.07, 0.14];
+export const MATRIX_DEPOSITS = [1000, 3000, 10000, 30000];
+export function farmMatrix(impliedMcap: number, odds: number, econ: ReturnType<typeof farmEconomics>, tvl: number) {
   const nets = MATRIX_SHARES.map(s => MATRIX_DEPOSITS.map(d => {
-    const net = impliedMcap * odds * s - (econ.gas_usd + d * CAPITAL_CHARGE_APY * econ.hold_days / 365);
+    const net = impliedMcap * odds * s * d / (tvl + d) - econ.gas_usd;
     return Math.round(net);
   }));
-  // Chosen cell = the matrix cell closest to the row's own parameters. The
-  // row's effective flat-equivalent share is DROP_SHARE x deposit/(TVL+deposit)
-  // = DROP_SHARE x DEPOSIT_SHARE_OF_TVL/(1+DEPOSIT_SHARE_OF_TVL) (~0.0014%),
-  // and its deposit is econ.capital_usd; neither is in the matrix grid, so
-  // take the nearest index on each axis (the deposit axis tops out at $500).
-  const effShare = DROP_SHARE * DEPOSIT_SHARE_OF_TVL / (1 + DEPOSIT_SHARE_OF_TVL);
+  // Chosen cell = the matrix cell closest to the row's own parameters
+  // (DROP_SHARE on the share axis, econ.capital_usd on the deposit axis).
   const closest = (arr: number[], v: number) => arr.reduce((best, x, i) => Math.abs(x - v) < Math.abs(arr[best] - v) ? i : best, 0);
-  const shareIdx = closest(MATRIX_SHARES, effShare);
+  const shareIdx = closest(MATRIX_SHARES, DROP_SHARE);
   const depIdx = closest(MATRIX_DEPOSITS, econ.capital_usd);
   return {
-    shares: ['0.0002%', '0.0005%', '0.001%'],
+    shares: ['3.5%', '7%', '14%'],
     deposits: MATRIX_DEPOSITS,
     nets,
     chosen: shareIdx * MATRIX_DEPOSITS.length + depIdx,
@@ -1158,16 +1172,16 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, od
   const chain = tier.gas_chain;
   const gasTotal = econ.gas_usd.toFixed(2);
   const deposit = Math.round(econ.capital_usd).toLocaleString('en-US');
-  const verdictLine = `${econ.verdict}: net $${econ.net_per_hour_usd >= 0 ? '+' : ''}${econ.net_per_hour_usd.toFixed(2)} per hour after $${econ.cost_usd.toFixed(2)} of costs, at a 7% drop share on a 0.02%-of-TVL deposit. Break-even share ${(econ.breakeven_share * 100).toFixed(4)}% of the expected value.`;
+  const verdictLine = `${econ.verdict}: net $${econ.net_per_hour_usd >= 0 ? '+' : ''}${econ.net_per_hour_usd.toFixed(2)} per hour after $${econ.cost_usd.toFixed(2)} of gas, at a 7% drop share on a $${deposit} deposit (0.02% of TVL, capped at $10,000). Break-even share ${(econ.breakeven_share * 100).toFixed(4)}% of the expected value.`;
   // Quantified exit rule: withdraw if TVL prints 20% below today's TVL.
   // 20% is a round-number drawdown rule, stated here, not fitted.
   const exitTvl = Math.round(p.tvl_usd * 0.8);
   return [
     `${verdictLine} Expected value $${Math.round(ev).toLocaleString('en-US')} (implied $${Math.round(ev / Math.max(odds, 1e-9)).toLocaleString('en-US')} times ${(odds * 100).toFixed(0)}% launch odds).`,
     `Use a fresh wallet holding only the funds you plan to farm, and keep its seed phrase offline. Cost: under $${tier.gas_per_tx_usd.toFixed(2)} of gas for the first transaction. Time: 5 minutes.`,
-    `${mechanism(p.category)} Deposit $${deposit} (0.02% of TVL) on ${chain} and keep the position open. Cost: $${deposit} of capital and about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 15 minutes to set up.`,
+    `${mechanism(p.category)} Deposit $${deposit} (0.02% of TVL, capped at $10,000) on ${chain} and keep the position open. Cost: $${deposit} of capital and about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 15 minutes to set up.`,
     `Do one qualifying action each week for ${econ.hold_days} days: ${weeklyAction(p.category)}. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas a week. Time: 10 minutes a week.`,
-    `Hold the position for at least ${econ.hold_days} days so the activity is counted in more than one snapshot. Cost: the $${deposit} stays locked (capital charge $${econ.capital_charge_usd.toFixed(2)} at 5% APY). Time: ${econ.hold_days} days.`,
+    `Hold the position for at least ${econ.hold_days} days so the activity is counted in more than one snapshot. Cost: the $${deposit} stays locked; the same money in a 4% T-Bill for ${econ.hold_days} days returns $${econ.tbill_usd.toFixed(2)}. Time: ${econ.hold_days} days.`,
     `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes; never pay to claim. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 10 minutes.`,
     `Write the wallet, the dates and every transaction in a farm log; unwind by withdrawing to the same wallet. Total gas for ${econ.transactions} transactions is about $${gasTotal}. Time: 5 minutes to log.`,
     `Exit if TVL prints below $${exitTvl.toLocaleString('en-US')} (20% below today's $${p.tvl_usd.toLocaleString('en-US')}), or when total costs pass the $${econ.cost_usd.toFixed(2)} budget. Verify any claim through official channels; inspect every signature before signing.`,
@@ -1254,7 +1268,7 @@ export function buildBoard(snapshot: Snapshot) {
       farm_capital_usd: econ.capital_usd,
       farm_hold_days: econ.hold_days,
       farm_gas_per_tx_usd: econ.gas_per_tx_usd,
-      farm_matrix: farmMatrix(mcap, odds, econ),
+      farm_matrix: farmMatrix(mcap, odds, econ, p.tvl_usd),
       peers: nearestPeers(p, peers),
       breakdown: {
         core_multiple: coreMultiple,

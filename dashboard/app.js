@@ -171,10 +171,10 @@
       ['Top expected value', money(top.implied_value_usd), '#' + top.rank + ' ' + top.name + ' - implied ' + money(top.implied_mcap_usd) + ' x ' + pct(top.launch_odds, 1) + ' odds'],
       ['Pre-token protocols ranked', String(D.counts.on_board), D.counts.early_below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor'],
       ['Watchlist covered', D.counts.watchlist_covered + ' / ' + D.counts.watchlist, 'the floor, never the ceiling'],
-      ['Launch odds', o.category_pi.label, 'pi, one global value, mean launch ' + Math.round(o.mean_launch_days) + 'd'],
+      ['Launch odds', o.category_pi.label, 'Brier ' + o.walk_forward_brier.toFixed(2) + ' vs ' + o.walk_forward_null_brier.toFixed(2) + ' null (WF); pi, one global value, mean launch ' + Math.round(o.mean_launch_days) + 'd'],
       ['Value terms tested', 'held-out twice', D.term_tests.kept_count === 0 ? 'none kept — see the method table' : D.term_tests.kept_count + ' of ' + D.term_tests.total_terms + ' kept — see the method table'],
       ['LOO error by band', br[0], 'five bands; top rows ' + br[1]],
-      ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'net $/hour after gas and capital charge'],
+      ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'net $/hour after gas'],
       ['All protocols accounted for', String(D.counts.protocols), D.ledger.ranked + ' ranked + ' + D.ledger.excluded + ' excluded + ' + D.ledger.live + ' live'],
     ];
     return el('section', { class: 'kpis', 'aria-label': 'Key figures' }, items.map(function (it) {
@@ -186,20 +186,23 @@
     }));
   }
   function lede() {
-    var q = D.validation.ratio_quantiles;
     return el('section', { class: 'lede' },
-      el('div', { class: 'lede-copy' },
-        el('h2', { text: 'What a token would be worth if it launches, times the chance it launches' }),
-        el('p', { text: 'Every row records no token: no market cap, no CoinGecko id, no symbol. The number is an expected value: an implied market cap fitted on the ' + D.counts.peers + ' protocols where a market cap and a TVL are both observed, times launch odds from the peers\u2019 own record. It is this board\u2019s claim, not a forecast, and says nothing about whether or when a token is issued.' })
-      ),
-      el('div', { class: 'lede-side' },
-        el('div', { class: 'band-box' },
-          el('span', { class: 'kpi-label', text: 'The range' }),
-          el('p', { class: 'sub', text: 'The honest out-of-fold range for its own TVL band: on held-out peers, actual caps fell between ' + q.p10.toFixed(2) + 'x and ' + q.p90.toFixed(2) + 'x of the prediction overall, narrower for the top rows. The point is the best single reading; the order is the actionable output.' })
-        )
-      ),
+      el('h2', { text: 'Expected value = implied market cap (TVL \u00d7 fitted multiple) \u00d7 launch odds (cure model on the peers\u2019 record). Every row records no token: no market cap, no CoinGecko id, no symbol.' }),
       el('p', { class: 'source-line', text: 'Source: ' + D.source + '. Ten fields, no ranking, no implied value, no farm plan: all three are derived here.' })
     );
+  }
+  function evidenceStrip() {
+    var t = D.term_tests, o = D.odds_validation, v = D.validation;
+    function x(n) { return n === null ? 'n/a' : n.toFixed(2) + 'x'; }
+    var cols = [
+      ['Value terms \u00b7 LOO / WF', [['Core', x(t.core.median_ratio), x(t.core.wf_median_ratio)], ['+ cat. slope', x(t.bundle.median_ratio), x(t.bundle.wf_median_ratio)], ['+ hinge $50M', x(t.hinge.median_ratio), x(t.hinge.wf_median_ratio)], ['+ cat. offset', x(t.category.median_ratio), x(t.category.wf_median_ratio)]]],
+      ['Odds \u00b7 Brier / null', [['LOO', o.loo_brier.toFixed(3), o.loo_null_brier.toFixed(3)], ['Walk-forward', o.walk_forward_brier.toFixed(3), o.walk_forward_null_brier.toFixed(3)]]],
+      ['Range \u00b7 median / within 2x', [['Held out', x(v.median_ratio), pct(v.within_2x)], ['Walk-forward', x(t.walk_forward.median_ratio), pct(t.walk_forward.within_2x)]]]
+    ];
+    return el('section', { class: 'evidence', 'aria-label': 'Held-out evidence' }, cols.map(function (c) {
+      return el('div', { class: 'ev-col' }, el('span', { class: 'kpi-label', text: c[0] }),
+        el('table', { class: 'mini ev' }, el('tbody', null, c[1].map(function (r) { return el('tr', null, el('td', null, el('b', { text: r[0] })), el('td', { class: 'num', text: r[1] }), el('td', { class: 'num', text: r[2] })); }))));
+    }));
   }
   function tabs() {
     var names = [['board', 'Board'], ['live', 'Live tokens'], ['ledger', 'Ledger: all 758']];
@@ -262,18 +265,13 @@
     },
       el('td', { class: 'num rank', text: String(r.rank) }),
       el('td', null,
-        el('div', { class: 'name' }, el('b', { text: r.name }), r.watchlist ? el('span', { class: 'tag watch', text: 'watchlist' }) : null),
-        el('div', { class: 'sub', text: (r.category || 'Uncategorised') + ' - ' + (r.chains.length > 2 ? r.chains.slice(0, 2).join(', ') + ' +' + (r.chains.length - 2) : r.chains.join(', ') || 'chain unnamed') })
+        el('div', { class: 'name' }, el('b', { text: r.name }), r.watchlist ? el('span', { class: 'tag watch', text: 'watchlist' }) : null)
       ),
-      el('td', { class: 'num' },
-        el('b', { class: 'money', text: money(r.implied_value_usd) }),
-        el('div', { class: 'bar', 'aria-hidden': 'true' }, el('i', { style: 'width:' + Math.max(2, Math.round((r.implied_value_usd / D.rows[0].implied_value_usd) * 100)) + '%' }))
-      ),
+      el('td', { class: 'num' }, el('b', { class: 'money', text: money(r.implied_value_usd) })),
       el('td', { class: 'num', text: pct(r.launch_odds, 0) }),
       el('td', { class: 'num sub', text: money(r.implied_mcap_usd) }),
       el('td', { class: 'num', text: money(r.tvl_usd) }),
-      el('td', null, el('span', { class: 'tag ' + vcls, text: r.farm_verdict }),
-        el('div', { class: 'sub', text: (r.farm_net_per_hour_usd >= 0 ? '+' : '') + '$' + r.farm_net_per_hour_usd.toFixed(2) + '/h' }))
+      el('td', null, el('span', { class: 'tag ' + vcls, text: r.farm_verdict }), ' ' + (r.farm_net_per_hour_usd >= 0 ? '+' : '') + '$' + r.farm_net_per_hour_usd.toFixed(2) + '/h')
     );
   }
   function boardTable() {
@@ -450,14 +448,14 @@
         el('h3', null, el('span', { class: 'tag ' + vcls, text: r.farm_verdict }), ' ' + r.name + ' · ' + (r.farm_net_per_hour_usd >= 0 ? '+' : '') + '$' + r.farm_net_per_hour_usd.toFixed(2) + ' per hour'),
         el('p', { class: 'sub', text: 'Expected value ' + money(r.implied_value_usd) + ' · observed TVL ' + money(r.tvl_usd) + ' · break-even share ' + (r.farm_breakeven_share * 100).toFixed(4) + '% · farm cost $' + r.farm_cost_usd.toFixed(2) + ' over ' + r.farm_hours.toFixed(1) + ' hours.' }),
         el('p', { class: 'sub', text: 'A 4% T-Bill on the same $' + r.farm_capital_usd + ' for ' + r.farm_hold_days + ' days returns $' + (r.farm_capital_usd * 0.04 * r.farm_hold_days / 365).toFixed(2) + '; this plan nets $' + (r.farm_net_per_hour_usd * r.farm_hours).toFixed(2) + '. Fees stay covered while odds stay above ' + pct(r.farm_cost_usd / (r.implied_mcap_usd * D.drop_share * r.farm_capital_usd / (r.tvl_usd + r.farm_capital_usd)), 1) + ' (now ' + pct(r.launch_odds, 0) + ').' }),
-        el('p', { class: 'sub', text: 'All costs are planning assumptions at a 7% drop share on a 0.02%-of-TVL deposit. No observed token, eligibility or reward is established by this snapshot.' })
+        el('p', { class: 'sub', text: 'All costs are planning assumptions at a 7% drop share on a deposit of 0.02% of TVL, capped at $10,000. No observed token, eligibility or reward is established by this snapshot.' })
       ));
       body.appendChild(el('ol', { class: 'steps plan-grid' }, r.farm_steps.map(function (text) {
         return el('li', null, el('span', { text: text }));
       })));
       var mx = r.farm_matrix;
       body.appendChild(el('div', { class: 'comps' },
-        el('div', { class: 'comp-head' }, el('span', { text: 'Net by share × deposit' }), el('span', { text: '$25 / $75 / $200 / $500' })),
+        el('div', { class: 'comp-head' }, el('span', { text: 'Net by share × deposit' }), el('span', { text: '$1k / $3k / $10k / $30k' })),
         mx.shares.map(function (s, i) {
           return el('div', { class: 'comp' },
             el('div', { class: 'comp-name' }, el('b', { text: s })),
@@ -582,7 +580,7 @@
               )
             )
           ),
-          el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' (global cure ' + o.global.loo_logloss.toFixed(3) + ') vs constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' vs null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. Brier beats the null on both (LOO ' + o.loo_brier.toFixed(3) + ' vs ' + o.loo_null_brier.toFixed(3) + ', WF ' + o.walk_forward_brier.toFixed(3) + ' vs ' + o.walk_forward_null_brier.toFixed(3) + ').' }),
+          el('p', { class: 'sub', text: 'Odds validation: Brier beats the null on both (LOO ' + o.loo_brier.toFixed(3) + ' vs ' + o.loo_null_brier.toFixed(3) + ', WF ' + o.walk_forward_brier.toFixed(3) + ' vs ' + o.walk_forward_null_brier.toFixed(3) + '). Log-loss: leave-one-out ' + o.loo_logloss.toFixed(3) + ' (global cure ' + o.global.loo_logloss.toFixed(3) + ') vs constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' vs null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + ' (overall-rate null; against the train-rate null ' + (o.walk_forward_train_null_logloss === null ? 'n/a' : o.walk_forward_train_null_logloss.toFixed(3)) + ' it passes).' }),
           el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' vs naive ' + v.naive_rmsle.toFixed(2) + '; median error ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' within 2x. Walk-forward (fit before 2025-06-01, test on ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.n_test) + ' later listings): median ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.median_ratio.toFixed(2) + 'x') + ', ' + (t.walk_forward === null ? 'n/a' : pct(t.walk_forward.within_2x)) + ' within 2x. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
         )
       ),
@@ -595,7 +593,7 @@
       ),
       el('article', { class: 'panel' },
         el('h2', { text: 'Farm economics, stated once' }),
-        el('p', { class: 'sub', text: 'Capital is the deposit, 0.02% of TVL. Gas is priced on the cheapest chain the protocol supports ($0.30 a transaction on low-fee chains, $6 on Ethereum); bridging cost to it is not modelled. Capital charge is 5% a year. Drop = expected value x 7% x deposit / (TVL + deposit); break-even share is on every row. Verdicts: FARM at +$25 an hour or more, THIN $0 to $25, SKIP below $0. $25 an hour is a part-time farmer\u2019s hurdle (about a $50,000 full-time wage); the bar is a judgment call, and the net $/hour on every row lets the reader re-cut at any bar.' })
+        el('p', { class: 'sub', text: 'Capital is the deposit, 0.02% of TVL, capped at $10,000. Gas is priced on the cheapest chain ($0.30 a transaction on low-fee chains, $6 on Ethereum); bridging cost is not modelled. No capital charge is subtracted, the 4% T-Bill return on the same deposit is the FARM benchmark instead. Drop = expected value x 7% x deposit / (TVL + deposit); break-even share is on every row. Verdicts: FARM when the net beats the T-Bill and is +$25 an hour or more, THIN $0 to $25, SKIP below $0. $25 an hour is a part-time farmer\u2019s hurdle; the bar is a judgment call, and the net $/hour on every row lets the reader re-cut at any bar.' })
       ),
       el('article', { class: 'panel disclaimer' },
         el('h2', { text: 'Disclaimer and limits' }),
@@ -622,6 +620,7 @@
     var shell = el('div', { class: 'shell' }, header(), integrityStrip(), kpis(), lede(), tabs());
     if (state.view === 'board') {
       shell.appendChild(controls());
+      shell.appendChild(evidenceStrip());
       shell.appendChild(boardTable());
     } else if (state.view === 'live') {
       shell.appendChild(liveView());

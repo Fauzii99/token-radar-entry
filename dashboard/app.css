@@ -64,12 +64,11 @@ button { cursor: pointer; }
 .kpi-value { font: 600 19px/1.2 var(--font-num); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; align-self: end; }
 .kpi-note { color: var(--muted); font-size: 11.5px; line-height: 1.35; }
 
-.lede { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(260px, 1fr); gap: var(--s4); align-items: start; }
-.lede-copy { display: grid; gap: var(--s2); }
-.lede-copy h2 { font-size: 21px; max-width: 22ch; }
-.lede-copy p { max-width: 74ch; color: var(--ink-2); font-size: 14px; }
-.lede-side { display: grid; gap: var(--s3); }
-.band-box { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--s3) var(--s4); display: grid; gap: var(--s1); }
+.lede { display: grid; gap: var(--s2); }
+.lede h2 { font-size: 17px; max-width: 100ch; }
+.evidence { display: grid; grid-template-columns: repeat(3, 1fr); gap: var(--s4); }
+.ev-col { display: grid; gap: var(--s1); align-content: start; }
+table.mini.ev td { padding: 5px var(--s2); }
 .source-line { grid-column: 1 / -1; color: var(--muted); font-size: 11.5px; line-height: 1.5; border-top: 1px solid var(--border); padding-top: var(--s3); overflow-wrap: anywhere; }
 
 .tabs { display: flex; gap: var(--s2); flex-wrap: wrap; }
@@ -115,8 +114,6 @@ td.rank { color: var(--muted); font-weight: 600; }
 .name b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 22ch; font-size: 14px; }
 .name .tag { flex: 0 0 auto; }
 .money { font-size: 14px; }
-.bar { height: 3px; background: var(--border); border-radius: 2px; margin-top: 5px; min-width: 54px; overflow: hidden; }
-.bar i { display: block; height: 100%; background: var(--accent); border-radius: 2px; }
 .pos { color: var(--pos); }
 .neg { color: var(--neg); }
 .muted { color: var(--muted); }
@@ -201,13 +198,12 @@ table.mini th, table.mini td { padding: 7px var(--s2); overflow-wrap: anywhere; 
 .checks li.fail { color: var(--neg); border-color: var(--neg); }
 
 @media (max-width: 1040px) {
-  .lede { grid-template-columns: 1fr; }
+  .evidence { grid-template-columns: 1fr; }
   .method-grid { grid-template-columns: 1fr; }
   .checks { grid-template-columns: 1fr; }
 }
 @media (max-width: 720px) {
   .shell { padding: var(--s4) var(--s3) var(--s6); gap: var(--s4); }
-  .lede-copy h2 { font-size: 22px; }
   .kpis { grid-template-columns: 1fr 1fr; }
   .kpi { padding: var(--s3); }
   .kpi-value { font-size: 18px; }
