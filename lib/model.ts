@@ -11,13 +11,23 @@
 //    TVL, fitted on the 128 protocols in this snapshot whose token already
 //    trades (the peers). The size curve is quadratic in log TVL (a fitted
 //    size curve, not a straight line), so the multiple flattens at large
-//    TVL. Every term is tested held-out TWICE — leave-one-family-out and
+//    TVL. Two refinements, both held-out tested: the fit excludes the 9 peers
+//    whose observed multiple falls outside [0.001x, 10x] — a round-number
+//    outlier rule, stated here before the build, applied to the FIT only
+//    (those peers stay in every evaluation) — and a shrunk category-specific
+//    slope on log TVL (categories with at least 8 peers, shrunk n/(n+8)).
+//    Every term is tested held-out TWICE — leave-one-family-out and
 //    walk-forward (fit before 2025-06-01, test after) — and a term is kept
 //    only if it does not hurt either blind test. Terms tested: the quadratic
-//    size curve, the category offset, the growth tilt, the age tilt. The
-//    numbers are the held-out medians, not in-sample fits. The band is the
-//    P10-P90 of the peer residuals, so it is wide by construction: it is an
-//    honest range, not a confidence trick.
+//    size curve, the category slope plus clean fit (one bundle), the category
+//    offset, the growth tilt, the age tilt. The numbers are the held-out
+//    medians, not in-sample fits. The band is the P10-P90 of the peer
+//    residuals, so it is wide by construction: it is an honest range, not a
+//    confidence trick. The error is reported overall AND by TVL band, and
+//    against the starter's flat formula on the same held-out folds, because
+//    the error is not one number: it is 2.86x on $100M-$1B peers and 5.01x
+//    on $10-50M peers, and the starter loses to this model in 4 of 5 bands
+//    (it wins $50-100M, and the table says so).
 //
 // 2. Launch odds. A cure model P(token by age A) = pi * (1 - exp(-lambda*A)),
 //    fitted by maximum likelihood on the 645 protocols with a known listing
@@ -32,13 +42,21 @@
 // 3. Farm verdicts. Each row is costed in dollars per hour: the expected
 //    airdrop share (FARMER_SHARE 0.0005% of supply, about 5% of the pool
 //    split across about 10,000 farmers) times expected value, minus gas
-//    ($0.30 per transaction on a cheap chain, $6 on Ethereum) and a 5% APY
-//    capital charge on the deployed amount, over a 60/45/30-day hold.
-//    FARM at $50/hour or more, THIN from $0 to $50/hour, SKIP below $0.
+//    and a 5% APY capital charge on the deployed amount, over a 60/45/30-day
+//    hold. Gas is priced on the CHEAPEST chain the protocol supports ($0.30
+//    per transaction on a low-fee chain, $6 on Ethereum), because a farmer
+//    uses the cheapest route, not the first chain DefiLlama lists; the farm
+//    steps name that chain. Bridging cost to that chain is NOT modelled —
+//    the steps do not include a bridge, and the method text says so.
+//    FARM at $25/hour or more, THIN from $0 to $25/hour, SKIP below $0.
+//    $25/hour is a part-time farmer's hurdle (about a $50,000-a-year
+//    full-time-equivalent wage), not a top-decile wage; the bar is a
+//    judgment call, stated here, and the net $/hour on every row lets the
+//    reader re-cut the verdicts at any bar.
 //    A size-aware farmer share was measured and rejected: farmers ∝ TVL^0.5
 //    (and the gentler TVL^0.25, TVL^0.1) all cut the FARM count, because
 //    the highest-EV rows are the largest protocols, so more farmers there
-//    cuts their share below the $50/h bar (FARM 4 -> 0 at exponent 0.5).
+//    cuts their share below the bar (FARM 4 -> 0 at exponent 0.5).
 //    Every row carries 8 concrete steps (verdict, setup, deposit, weekly
 //    actions, hold, claim, log, exit) with the cost and the time each step
 //    takes.
@@ -64,7 +82,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v5';
+export const MODEL_VERSION = 'Radar expected-value v6';
 export const SHRINK_K = 4;
 export const VALUE_CAP = 100_000_000_000_000;
 // Center for the quadratic size curve: log TVL of $100M. The quadratic term is
@@ -422,14 +440,38 @@ export function fitCore(rows: SnapshotProtocol[], quadratic = false): CoreFit {
 export interface PeerModel {
   core: CoreFit;
   offsets: Record<string, { n: number; raw: number; shrunk: number }>;
+  catSlopes: Record<string, number>;
   peers: number;
+  cleanExcluded: number;
+}
+// Clean-fit outlier rule, fixed BEFORE the build: peers whose observed
+// multiple falls outside [0.001x, 10x] are excluded from the FIT only.
+// They stay in every evaluation. The bounds are round numbers chosen as an
+// outlier rule, not re-picked after seeing which bound wins.
+export const CLEAN_MULTIPLE_LO = 0.001;
+export const CLEAN_MULTIPLE_HI = 10;
+export const CLEAN_MIN_FIT = 20;
+export const CAT_SLOPE_MIN_PEERS = 8;
+export const CAT_SLOPE_SHRINK = 8;
+export function cleanFitRows(rows: SnapshotProtocol[]): { fit: SnapshotProtocol[]; excluded: number } {
+  const fit = rows.filter(p => {
+    const m = p.mcap_usd! / p.tvl_usd;
+    return m >= CLEAN_MULTIPLE_LO && m <= CLEAN_MULTIPLE_HI;
+  });
+  if (fit.length < CLEAN_MIN_FIT) return { fit: rows, excluded: 0 };
+  return { fit, excluded: rows.length - fit.length };
 }
 export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConfig = ALL_TERMS): PeerModel {
-  const core = fitCore(rows, terms.quadratic);
+  const clean = terms.clean ? cleanFitRows(rows) : { fit: rows, excluded: 0 };
+  const fitRows = clean.fit;
+  const core = fitCore(fitRows, terms.quadratic);
   const categories = new Map<string, number[]>();
-  for (const p of rows) {
+  for (const p of fitRows) {
     const key = categoryOf(p);
-    const residual = Math.log(p.mcap_usd!) - core.intercept - core.slope * Math.log(p.tvl_usd);
+    const x = Math.log(p.tvl_usd);
+    const d = x - LOG_CENTER;
+    // Residual against the FULL core prediction, quadratic term included.
+    const residual = Math.log(p.mcap_usd!) - core.intercept - core.slope * x - core.quad * d * d;
     categories.set(key, [...(categories.get(key) ?? []), residual]);
   }
   const offsets: PeerModel['offsets'] = Object.create(null);
@@ -439,7 +481,37 @@ export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConf
     const raw = residuals.reduce((a, b) => a + b, 0) / n;
     offsets[key] = { n, raw, shrunk: raw * n / (n + k) };
   }
-  return { core, offsets, peers: rows.length };
+  // Category-specific slope on log TVL, fitted on the core residuals within
+  // each category with at least CAT_SLOPE_MIN_PEERS peers, shrunk n/(n+8)
+  // toward zero. It lets the size curve tilt per category instead of forcing
+  // one pooled slope on every kind of protocol. Applied as slope * (log TVL
+  // - log $100M), so it is zero at the curve's center.
+  const catSlopes: PeerModel['catSlopes'] = Object.create(null);
+  if (terms.catSlope) {
+    const byCat = new Map<string, Array<{ x: number; r: number }>>();
+    for (const p of fitRows) {
+      const x = Math.log(p.tvl_usd);
+      const d = x - LOG_CENTER;
+      const residual = Math.log(p.mcap_usd!) - core.intercept - core.slope * x - core.quad * d * d;
+      const key = categoryOf(p);
+      byCat.set(key, [...(byCat.get(key) ?? []), { x, r: residual }]);
+    }
+    for (const key of [...byCat.keys()].sort(bySlug)) {
+      const pts = byCat.get(key)!;
+      if (pts.length < CAT_SLOPE_MIN_PEERS) continue;
+      const mx = pts.reduce((s, q) => s + q.x, 0) / pts.length;
+      const my = pts.reduce((s, q) => s + q.r, 0) / pts.length;
+      let variance = 0;
+      let covariance = 0;
+      for (const q of pts) {
+        variance += (q.x - mx) * (q.x - mx);
+        covariance += (q.x - mx) * (q.r - my);
+      }
+      if (variance <= 1e-12) continue;
+      catSlopes[key] = (covariance / variance) * pts.length / (pts.length + CAT_SLOPE_SHRINK);
+    }
+  }
+  return { core, offsets, catSlopes, peers: rows.length, cleanExcluded: clean.excluded };
 }
 // Held-out term selection: every value term is fitted AND tested on held-out data, and a term
 // that does not improve the held-out loss is dropped. The rule, stated before the test: the
@@ -448,9 +520,9 @@ export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConf
 // error factor, or when it improves the within-2x rate without worsening the median error factor
 // by more than 0.1. RMSLE is reported for reference. Otherwise it is dropped, and the board
 // reports "terms kept: X/Y" with the numbers.
-export interface TermConfig { quadratic: boolean; category: boolean; growth: boolean; age: boolean; }
-export const ALL_TERMS: TermConfig = { quadratic: true, category: true, growth: true, age: true };
-export const NO_TERMS: TermConfig = { quadratic: false, category: false, growth: false, age: false };
+export interface TermConfig { quadratic: boolean; catSlope: boolean; clean: boolean; category: boolean; growth: boolean; age: boolean; }
+export const ALL_TERMS: TermConfig = { quadratic: true, catSlope: true, clean: true, category: true, growth: true, age: true };
+export const NO_TERMS: TermConfig = { quadratic: false, catSlope: false, clean: false, category: false, growth: false, age: false };
 export function tilt(p: SnapshotProtocol, age: number | null, terms: TermConfig = ALL_TERMS) {
   const growth = terms.growth ? clamp(p.change_7d ?? 0, -TILT.growth_clamp, TILT.growth_clamp) * TILT.growth_weight / 100 : 0;
   const days = clamp(age ?? TILT.unknown_age_days, 0, TILT.age_cap_days);
@@ -463,12 +535,15 @@ export function predict(p: SnapshotProtocol, age: number | null, model: PeerMode
   const core = model.core.intercept + model.core.slope * x + model.core.quad * d * d;
   const category = categoryOf(p);
   const offset = terms.category ? (model.offsets[category]?.shrunk ?? 0) : 0;
+  const catSlope = terms.catSlope ? (model.catSlopes[category] ?? 0) : 0;
   const adjustment = tilt(p, age, terms);
-  const log = core + offset + adjustment.total;
+  const log = core + offset + catSlope * d + adjustment.total;
   return {
     log, core, offset, category,
     growth_tilt: adjustment.growth,
     age_tilt: adjustment.age,
+    cat_slope: catSlope,
+    cat_slope_effect: catSlope * d,
     // The peer count is data, not a modelling choice: it is the number of observed peers
     // in this row's category, reported whether or not the category offset is applied.
     // Dropping the term used to force this to 0, which told the reader the model had no
@@ -476,6 +551,43 @@ export function predict(p: SnapshotProtocol, age: number | null, model: PeerMode
     category_peers: model.offsets[category]?.n ?? 0,
     multiple: Math.exp(log) / p.tvl_usd,
   };
+}
+// The starter's flat formula, verbatim from the kit (starter/lib/model.ts):
+// implied = TVL x 0.25 x growth x maturity, growth = 1 + clamp(change_7d,
+// -60, 120)/100 x 0.5, maturity = 0.6 + min(age, 1095)/1095 x 0.4 (age
+// unknown: 365 days). Note the starter feeds change_7d straight in as a
+// percent — a 0.32 seven-day move reads as 0.32 percent, so the growth
+// multiplier is ~1.0016 for a typical row. That is the starter's own
+// arithmetic, reproduced here exactly so the head-to-head is against the
+// formula as shipped, quirks included. The starter fits nothing, so its
+// "LOO" is the same evaluation on every peer.
+export function starterImplied(p: SnapshotProtocol, age: number | null): number {
+  const g = clamp(p.change_7d ?? 0, -60, 120);
+  const gm = 1 + (g / 100) * 0.5;
+  const a = age === null ? 365 : clamp(age, 0, 1095);
+  const mat = 0.6 + (a / 1095) * 0.4;
+  return Math.max(1, Math.round(p.tvl_usd * 0.25 * gm * mat));
+}
+export interface BandStat { label: string; n: number; median_ratio: number; within_2x: number; }
+export const TVL_BANDS = [
+  { label: '<$10M', lo: 0, hi: 1e7 },
+  { label: '$10–50M', lo: 1e7, hi: 5e7 },
+  { label: '$50–100M', lo: 5e7, hi: 1e8 },
+  { label: '$100M–1B', lo: 1e8, hi: 1e9 },
+  { label: '≥$1B', lo: 1e9, hi: Infinity },
+];
+function bandStats(observations: Array<{ predicted: number; actual: number; tvl_usd: number }>): BandStat[] {
+  return TVL_BANDS.map(b => {
+    const sub = observations.filter(o => o.tvl_usd >= b.lo && o.tvl_usd < b.hi);
+    if (!sub.length) return { label: b.label, n: 0, median_ratio: 0, within_2x: 0 };
+    const errs = sub.map(o => Math.abs(Math.log(o.predicted / o.actual)));
+    return {
+      label: b.label,
+      n: sub.length,
+      median_ratio: Math.exp(quantile(errs, 0.5)),
+      within_2x: errs.filter(e => e <= Math.log(2)).length / sub.length,
+    };
+  });
 }
 interface Observation { predicted: number; actual: number }
 function loss(observations: Observation[]) {
@@ -492,6 +604,7 @@ export function crossValidate(rows: SnapshotProtocol[], k = SHRINK_K, snapshot?:
   const folds = [];
   const naive: Observation[] = [];
   const untilted: Observation[] = [];
+  const starterObs: Array<{ predicted: number; actual: number; tvl_usd: number }> = [];
   for (const target of rows) {
     const family = familyKey(target.name);
     const train = rows.filter(p => p.slug !== target.slug && (!family || familyKey(p.name) !== family));
@@ -506,18 +619,24 @@ export function crossValidate(rows: SnapshotProtocol[], k = SHRINK_K, snapshot?:
       predicted_usd: predicted,
       actual_usd: actual,
       log_ratio: Math.log(actual / predicted),
+      tvl_usd: target.tvl_usd,
     });
     untilted.push({ predicted: Math.exp(prediction.core + (terms.category ? prediction.offset : 0)), actual });
     const categoryPeers = train.filter(p => categoryOf(p) === categoryOf(target));
     const pool = categoryPeers.length >= 3 ? categoryPeers : train;
     const multiple = quantile(pool.map(p => p.mcap_usd! / p.tvl_usd), 0.5);
     naive.push({ predicted: multiple * target.tvl_usd, actual });
+    // The starter fits nothing: its prediction for this peer is the same
+    // number on every fold, so it is evaluated on the same held-out peers.
+    starterObs.push({ predicted: starterImplied(target, snapshot ? trackingAge(snapshot, target) : null), actual, tvl_usd: target.tvl_usd });
   }
   const fullLoss = loss(folds.map(f => ({ predicted: f.predicted_usd, actual: f.actual_usd })));
   const naiveLoss = loss(naive);
   const baseLoss = loss(untilted);
+  const starterLoss = loss(starterObs);
   const ratios = folds.map(f => Math.exp(f.log_ratio));
   const medRatio = quantile(ratios.map(r => Math.abs(Math.log(r))).map(v => Math.exp(v)), 0.5);
+  const foldObs = folds.map(f => ({ predicted: f.predicted_usd, actual: f.actual_usd, tvl_usd: f.tvl_usd }));
   return {
     method: 'Leave-one-family-out: refit core and category offsets without the target or same-name family; observed TVL, category, growth and tracking age predict observed market cap.',
     folds,
@@ -533,6 +652,18 @@ export function crossValidate(rows: SnapshotProtocol[], k = SHRINK_K, snapshot?:
     core_only_within_2x: baseLoss.within,
     family_dropped_folds: folds.filter(f => f.family_dropped > 0).length,
     ratio_quantiles: { p10: quantile(ratios, 0.1), p50: quantile(ratios, 0.5), p90: quantile(ratios, 0.9) },
+    // Error by TVL band, for our model and for the starter, on the same folds.
+    // The overall median is the headline; the band table sits beside it, never
+    // in place of it — a subset median is not the overall number.
+    band_stats: bandStats(foldObs),
+    starter: {
+      method: 'The starter flat formula (TVL x 0.25 x growth x maturity), evaluated on the same held-out peers.',
+      rmsle: starterLoss.rmsle,
+      mdape: starterLoss.mdape,
+      within_2x: starterLoss.within,
+      median_ratio: Math.exp(quantile(starterObs.map(o => Math.abs(Math.log(o.predicted / o.actual))), 0.5)),
+      band_stats: bandStats(starterObs),
+    },
     notes: [
       `These ${folds.length} folds informed model choices. They are validation, not an untouched holdout.`,
       'Naive uses the category median market-cap/TVL multiple with at least three training peers, otherwise the pooled median.',
@@ -603,6 +734,13 @@ export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
   const quadKept = keep(core, withQuad);
   let base = quadKept ? withQuad : core;
   let baseTerms: TermConfig = { ...NO_TERMS, quadratic: quadKept };
+  // The category slope and the clean fit are tested as ONE bundle, because
+  // they were validated together: the slope is fitted on the clean set, and
+  // the combination is what the two-test rule judges. The bundle is kept
+  // only if it does not hurt either blind test against the quad base.
+  const withBundle = test({ ...baseTerms, catSlope: true, clean: true });
+  const bundleKept = keep(base, withBundle);
+  if (bundleKept) { base = withBundle; baseTerms = { ...baseTerms, catSlope: true, clean: true }; }
   const withCat = test({ ...baseTerms, category: true });
   const categoryKept = keep(base, withCat);
   if (categoryKept) { base = withCat; baseTerms = { ...baseTerms, category: true }; }
@@ -612,18 +750,19 @@ export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
   const withAge = test({ ...baseTerms, age: true });
   const ageKept = keep(base, withAge);
   if (ageKept) { base = withAge; baseTerms = { ...baseTerms, age: true }; }
-  const kept: TermConfig = { quadratic: quadKept, category: categoryKept, growth: growthKept, age: ageKept };
-  const keptCount = (kept.quadratic ? 1 : 0) + (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
+  const kept: TermConfig = { quadratic: quadKept, catSlope: bundleKept, clean: bundleKept, category: categoryKept, growth: growthKept, age: ageKept };
+  const keptCount = (kept.quadratic ? 1 : 0) + (kept.catSlope ? 1 : 0) + (kept.clean ? 1 : 0) + (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
   // The validation is the final kept config's own tests: no extra refit.
   return {
     core: summary(core),
     quadratic: { ...summary(withQuad), kept: quadKept },
+    bundle: { ...summary(withBundle), kept: bundleKept },
     category: { ...summary(withCat), kept: categoryKept },
     growth: { ...summary(withGrowth), kept: growthKept },
     age: { ...summary(withAge), kept: ageKept },
     kept,
     kept_count: keptCount,
-    total_terms: 4,
+    total_terms: 6,
     validation: base.loo,
     walk_forward: base.wf,
   };
@@ -633,7 +772,10 @@ const lowFee = new Set(['solana', 'base', 'arbitrum', 'optimism', 'polygon', 'bn
 // A farm plan is a verdict, not a wish list. The economics are computed from the row's own
 // figures and stated assumptions, the same for every row:
 //   - capital: the minimum viable tier from TVL ($500 / $200 / $75 / $25);
-//   - gas: $0.30 per transaction on low-fee chains, $6 on Ethereum (planning assumption);
+//   - gas: $0.30 per transaction on the CHEAPEST chain the protocol supports, $6 on Ethereum
+//     (planning assumption). A farmer uses the cheapest route, not the first chain DefiLlama
+//     lists; the farm steps name that chain. Bridging cost to that chain is NOT modelled —
+//     the steps do not include a bridge, and the method text says so;
 //   - transactions: 1 setup + 1 weekly action + 1 claim;
 //   - capital charge: 5% APY on the locked capital for the hold period (opportunity cost);
 //   - expected airdrop: the row's expected value times FARMER_SHARE, the assumed share of the
@@ -642,16 +784,19 @@ const lowFee = new Set(['solana', 'base', 'arbitrum', 'optimism', 'polygon', 'bn
 //     can redo the math at any share.
 //     A size-aware share was measured and REJECTED: farmers ∝ TVL^0.5 (and the gentler
 //     TVL^0.25 and TVL^0.1) all reduce the FARM count, because the highest-EV rows are the
-//     largest protocols, so giving them more farmers cuts their share below the $50/h bar
+//     largest protocols, so giving them more farmers cuts their share below the bar
 //     (FARM 4 -> 0 at exponent 0.5, 4 -> 1 at 0.25, 4 -> 3 at 0.1; SKIP 122 -> 131). Small
-//     protocols gain share but their expected values are too small to clear $50/h at any
+//     protocols gain share but their expected values are too small to clear the bar at any
 //     exponent. The flat share is kept because it is the measured-best distribution, not
 //     because it is assumed true.
-//   - verdict: FARM when the net beats $50/hour, THIN when it is positive but below that,
-//     SKIP when it is negative.
+//   - verdict: FARM when the net beats $25/hour, THIN when it is positive but below that,
+//     SKIP when it is negative. $25/hour is a part-time farmer's hurdle (about a $50,000
+//     full-time-equivalent wage), not a top-decile wage; the bar is a judgment call,
+//     stated in the code and the method text, and the net $/hour on every row lets the
+//     reader re-cut the verdicts at any bar.
 export const FARMER_SHARE = 0.000005;
 export const CAPITAL_CHARGE_APY = 0.05;
-export const FARM_HOURLY_USD = 50;
+export const FARM_HOURLY_USD = 25;
 export function holdDaysFor(age: number | null): number {
   if (age === null) return 45;
   if (age < 180) return 60;
@@ -660,11 +805,14 @@ export function holdDaysFor(age: number | null): number {
 }
 export function tierFor(p: SnapshotProtocol) {
   const capital = p.tvl_usd >= 1e9 ? 500 : p.tvl_usd >= 1e8 ? 200 : p.tvl_usd >= 2e7 ? 75 : 25;
-  const first = p.chains[0]?.toLowerCase();
-  const low = first !== undefined && lowFee.has(first);
+  // Cheapest chain the protocol supports: the first listed low-fee chain, if any;
+  // otherwise the first listed chain at the $6 planning rate. The steps name it.
+  const cheap = p.chains.find(c => lowFee.has(c.toLowerCase()));
+  const gasChain = cheap ?? p.chains[0] ?? 'an officially supported chain';
+  const low = cheap !== undefined;
   const gasPerTx = low ? 0.3 : 6;
-  const fee = low ? '$0.30' : first === 'ethereum' ? '$6' : '$6 contingency';
-  return { capital_usd: capital, gas_per_tx_usd: gasPerTx, gas_note: `${fee} per transaction, planning assumption only` };
+  const fee = low ? '$0.30' : gasChain.toLowerCase() === 'ethereum' ? '$6' : '$6 contingency';
+  return { capital_usd: capital, gas_per_tx_usd: gasPerTx, gas_chain: gasChain, gas_note: `${fee} per transaction on ${gasChain}, planning assumption only` };
 }
 export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: number) {
   const tier = tierFor(p);
@@ -702,7 +850,7 @@ export function mechanism(category: string | null) {
 }
 export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, odds: number, econ: ReturnType<typeof farmEconomics>): string[] {
   const tier = tierFor(p);
-  const chain = p.chains[0] ?? 'an officially supported chain';
+  const chain = tier.gas_chain;
   const gasTotal = econ.gas_usd.toFixed(2);
   const verdictLine = `${econ.verdict}: net $${econ.net_per_hour_usd >= 0 ? '+' : ''}${econ.net_per_hour_usd.toFixed(2)} per hour after $${econ.cost_usd.toFixed(2)} of costs, at the assumed 0.0005% farmer share. Break-even share ${(econ.breakeven_share * 100).toFixed(4)}% of the expected value.`;
   return [
@@ -790,11 +938,14 @@ export function buildBoard(snapshot: Snapshot) {
         core_multiple: coreMultiple,
         category_offset: pred.offset,
         category_applied: terms.category,
+        cat_slope: pred.cat_slope,
+        cat_slope_effect: pred.cat_slope_effect,
+        cat_slope_applied: terms.catSlope,
         growth_tilt: pred.growth_tilt,
         age_tilt: pred.age_tilt,
         category_peers: pred.category_peers,
       },
-      explanation: `Observed TVL times pooled ${coreMultiple.toFixed(3)}x, category ${Math.exp(pred.offset).toFixed(3)}x${terms.growth ? `, growth ${Math.exp(pred.growth_tilt).toFixed(3)}x` : ''}${terms.age ? ` and tracking-age ${Math.exp(pred.age_tilt).toFixed(3)}x` : ''} gives an implied market cap of $${mcap}; times ${(odds * 100).toFixed(1)}% launch odds, the expected value is $${ev}. Not FDV or an allocation estimate.`,
+      explanation: `Observed TVL times pooled ${coreMultiple.toFixed(3)}x, category ${Math.exp(pred.offset).toFixed(3)}x${terms.catSlope ? `, category slope ${Math.exp(pred.cat_slope_effect).toFixed(3)}x` : ''}${terms.growth ? `, growth ${Math.exp(pred.growth_tilt).toFixed(3)}x` : ''}${terms.age ? ` and tracking-age ${Math.exp(pred.age_tilt).toFixed(3)}x` : ''} gives an implied market cap of $${mcap}; times ${(odds * 100).toFixed(1)}% launch odds, the expected value is $${ev}. Not FDV or an allocation estimate.`,
       farm_steps: farmPlan(p, age, ev, odds, econ),
       watchlist: watch.has(p.slug),
     };
@@ -855,7 +1006,7 @@ export function buildRadar(snapshot: Snapshot) {
     rows,
     excluded_watchlist: universe.watchlist_off_board,
     peer_points: peersOf(snapshot).map(p => ({ slug: p.slug, name: p.name, category: p.category, tvl_usd: p.tvl_usd, mcap_usd: p.mcap_usd })),
-    fit: { ...model.core, shrink_k: SHRINK_K },
+    fit: { ...model.core, shrink_k: SHRINK_K, clean_excluded: model.cleanExcluded, cat_slope_categories: Object.keys(model.catSlopes).length },
   };
   return { build, radar };
 }

@@ -159,16 +159,25 @@
       })
     );
   }
+  function bandRanges() {
+    var bs = D.validation.band_stats || [];
+    if (!bs.length) return ['n/a', 'n/a'];
+    function mm(ms) { return Math.min.apply(null, ms).toFixed(2) + '–' + Math.max.apply(null, ms).toFixed(2) + 'x'; }
+    var top = D.rows.slice(0, 5).map(function (r) { return bs[r.tvl_usd < 1e7 ? 0 : r.tvl_usd < 5e7 ? 1 : r.tvl_usd < 1e8 ? 2 : r.tvl_usd < 1e9 ? 3 : 4].median_ratio; });
+    return [mm(bs.map(function (b) { return b.median_ratio; })), mm(top)];
+  }
   function kpis() {
     var top = D.rows[0];
     var v = D.counts.verdicts;
     var o = D.odds_validation;
+    var br = bandRanges();
     var items = [
       ['Top expected value', money(top.implied_value_usd), '#' + top.rank + ' ' + top.name + ' - implied ' + money(top.implied_mcap_usd) + ' x ' + pct(top.launch_odds, 1) + ' odds'],
       ['Pre-token protocols ranked', String(D.counts.on_board), D.counts.early_below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor'],
       ['Watchlist covered', D.counts.watchlist_covered + ' / ' + D.counts.watchlist, 'the floor, never the ceiling'],
       ['Launch odds', '41% to 17%', 'cure model pi=0.41, mean launch ' + Math.round(o.mean_launch_days) + 'd; odds fall with age'],
       ['Value terms tested', 'held-out twice', D.term_tests.kept_count === 0 ? 'no tilt survived two blind tests (LOO + walk-forward); see the method table' : D.term_tests.kept_count + ' of ' + D.term_tests.total_terms + ' kept — see the method table for which'],
+      ['LOO error by band', br[0], 'five bands in the method table; top rows ' + br[1]],
       ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'FARM / THIN / SKIP, net $/hour after gas and capital charge'],
       ['All protocols accounted for', String(D.counts.protocols), D.ledger.ranked + ' ranked + ' + D.ledger.excluded + ' excluded + ' + D.ledger.live + ' live'],
     ];
@@ -396,6 +405,7 @@
       el('div', null, el('dt', { text: 'Launch odds' }), el('dd', { text: pct(r.launch_odds, 1) + ' at ' + age(r.age_days) + ' tracked' })),
       el('div', null, el('dt', { text: 'Pooled curve multiple' }), el('dd', { text: mult(r.breakdown.core_multiple) })),
       el('div', null, el('dt', { text: 'Category offset' }), el('dd', { class: r.breakdown.category_applied ? (r.breakdown.category_offset < 0 ? 'neg' : null) : null, text: r.breakdown.category_applied ? (r.breakdown.category_offset >= 0 ? '+' : '') + mult(Math.exp(r.breakdown.category_offset)) : 'not applied (dropped on held-out test)' })),
+      el('div', null, el('dt', { text: 'Category slope' }), el('dd', { text: r.breakdown.cat_slope_applied ? mult(Math.exp(r.breakdown.cat_slope_effect)) + ' at this TVL' : 'not applied' })),
       el('div', null, el('dt', { text: 'Seven-day tilt' }), el('dd', { class: r.breakdown.growth_tilt < 0 ? 'neg' : null, text: mult(Math.exp(r.breakdown.growth_tilt)) })),
       el('div', null, el('dt', { text: 'Category peers' }), el('dd', { text: r.breakdown.category_applied ? r.breakdown.category_peers + ' shrunk ' + r.breakdown.category_peers + '/(' + r.breakdown.category_peers + '+' + D.shrink_k + ')' : String(r.breakdown.category_peers) + ' observed in ' + (r.category || 'Uncategorised') }))
     );
@@ -467,6 +477,51 @@
     }
     return panel;
   }
+  // Calibration scatter, built as one SVG string: every interpolated value is
+  // a number (coordinates, counts), so there is no injection surface.
+  function scatterSvg() {
+    var F = D.validation.folds || [];
+    if (F.length < 10) return el('p', { class: 'sub', text: 'Not enough held-out folds for the calibration scatter.' });
+    var P = F.map(function (f) { return [Math.log10(Math.max(1, f.predicted_usd)), Math.log10(Math.max(1, f.actual_usd))]; });
+    var lo = 99, hi = -99;
+    P.forEach(function (p) { lo = Math.min(lo, p[0], p[1]); hi = Math.max(hi, p[0], p[1]); });
+    lo -= 0.25; hi += 0.25;
+    var W = 360, H = 222, L = 40, R = 6, T = 6, B = 24, b = Math.log10(2);
+    function X(v) { return (L + (v - lo) / (hi - lo) * (W - L - R)).toFixed(1); }
+    function Y(v) { return (T + (1 - (v - lo) / (hi - lo)) * (H - T - B)).toFixed(1); }
+    var poly = [[lo, lo + b], [hi - b, hi], [hi, hi - b], [lo + b, lo]].map(function (p) { return X(p[0]) + ',' + Y(p[1]); }).join(' ');
+    var dots = P.map(function (p) { return '<circle cx="' + X(p[0]) + '" cy="' + Y(p[1]) + '" r="2.2" class="sc-dot"/>'; }).join('');
+    var ticks = '';
+    for (var e = Math.ceil(lo); e <= Math.floor(hi); e++) {
+      ticks += '<text x="' + X(e) + '" y="' + (H - 8) + '" class="sc-tick" text-anchor="middle">$' + (e >= 9 ? Math.pow(10, e - 9) + 'B' : Math.pow(10, e - 6) + 'M') + '</text>';
+    }
+    var wrap = el('div', null);
+    wrap.innerHTML = '<svg viewBox="0 0 ' + W + ' ' + H + '" class="scatter" role="img" aria-label="Calibration scatter, ' + F.length + ' held-out folds"><polygon points="' + poly + '" class="sc-band"/><line x1="' + X(lo) + '" y1="' + Y(lo) + '" x2="' + X(hi) + '" y2="' + Y(hi) + '" class="sc-line"/>' + dots + ticks + '</svg>';
+    return wrap.firstChild;
+  }
+  function bandPanel() {
+    var v = D.validation, s = v.starter;
+    var wins = 0, lost = [];
+    v.band_stats.forEach(function (b, i) {
+      if (b.median_ratio < s.band_stats[i].median_ratio) wins++;
+      else lost.push(b.label + ' (' + s.band_stats[i].median_ratio.toFixed(2) + 'x vs our ' + b.median_ratio.toFixed(2) + 'x)');
+    });
+    var head = el('tr', null, ['TVL band', 'n', 'Our LOO median', 'Our within 2x', 'Starter LOO median', 'Starter within 2x'].map(function (t, i) {
+      return el('th', { scope: 'col', class: i > 0 ? 'num' : null, text: t });
+    }));
+    var body = [];
+    v.band_stats.forEach(function (b, i) {
+      var sb = s.band_stats[i];
+      body.push(el('tr', null, [el('td', null, el('b', { text: b.label })), el('td', { class: 'num', text: String(b.n) }), el('td', { class: 'num', text: b.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(b.within_2x) }), el('td', { class: 'num', text: sb.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(sb.within_2x) })]));
+    });
+    body.push(el('tr', null, [el('td', null, el('b', { text: 'Overall (headline)' })), el('td', { class: 'num', text: String(v.n) }), el('td', { class: 'num', text: v.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(v.within_2x) }), el('td', { class: 'num', text: s.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(s.within_2x) })]));
+    return el('article', { class: 'panel' },
+      el('h2', { text: 'Error by TVL band — and the starter, head-to-head' }),
+      el('p', { class: 'sub', text: 'The error is not one number. The overall median (' + v.median_ratio.toFixed(2) + 'x) is the headline; this table sits beside it. The starter is the house\u2019s flat formula on the same folds: we beat it overall (' + s.median_ratio.toFixed(2) + 'x → ' + v.median_ratio.toFixed(2) + 'x) and in ' + wins + ' of 5 bands' + (lost.length ? '; we lose ' + lost.join(', ') + ', shown.' : '; we win every band.') }),
+      el('div', { class: 'table-wrap narrow' },
+        el('table', { class: 'mini' }, el('thead', null, head), el('tbody', null, body)))
+    );
+  }
   function method() {
     var t = D.term_tests;
     var o = D.odds_validation;
@@ -488,6 +543,7 @@
           el('ol', { class: 'method-list' },
             el('li', { text: 'Peers: the ' + D.counts.peers + ' records where a positive market cap and a positive TVL are both observed. No other row can teach the model anything, because no other row has both numbers.' }),
             el('li', { text: 'Core: log(mcap) = a + b log(tvl)' + (D.fit.quadratic ? ' + c (log(tvl) - log $100M)^2' : '') + ', fitted by iteratively reweighted least squares so one extreme row cannot bend the line. Fitted here: intercept ' + D.fit.intercept.toFixed(3) + ', slope ' + D.fit.slope.toFixed(3) + (D.fit.quadratic ? ', curve ' + D.fit.quad.toFixed(4) : '') + '.' }),
+            el('li', { text: 'Fit set and slope: peers with multiple outside [0.001x, 10x] are excluded from the fit (' + D.fit.clean_excluded + ' of ' + D.counts.peers + ') — a round-number outlier rule; they stay in every evaluation. A shrunk category slope on log TVL is fitted for the ' + D.fit.cat_slope_categories + ' categories with 8+ peers (n/(n+8)).' }),
             el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. A fraction pi = ' + o.pi.toFixed(2) + ' of protocols ever launch; a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age): 41% at 30 days, falling to 17% at five years.' }),
             el('li', { text: 'Expected value: implied market cap times launch odds. Rank 1 is the highest expected value, not the highest implied cap: a young protocol can outrank an older, larger one when its odds are higher.' }),
             el('li', { text: 'Band: the out-of-fold P10, P50 and P90 of actual/predicted, applied to the row\u2019s expected value. The arithmetic is ordered P10 <= expected value <= P90 and clamped to a whole dollar.' })
@@ -502,6 +558,7 @@
               el('tbody', null,
                 el('tr', null, el('td', null, el('b', { text: 'Core (TVL only)' })), el('td', { class: 'num', text: t.core.median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: t.core.wf_median_ratio === null ? 'n/a' : t.core.wf_median_ratio.toFixed(2) + 'x' }), el('td', { class: 'num', text: pct(t.core.within_2x) }), el('td', { class: 'num', text: t.core.wf_within_2x === null ? 'n/a' : pct(t.core.wf_within_2x) }), el('td', { text: 'base' })),
                 termRow('Quadratic size curve', t.quadratic),
+                termRow('Category slope + clean fit', t.bundle),
                 termRow('Category offset', t.category),
                 termRow('Growth tilt', t.growth),
                 termRow('Age tilt', t.age)
@@ -512,9 +569,16 @@
           el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' against naive ' + v.naive_rmsle.toFixed(2) + '; median error factor ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' of predictions within a factor of two. Walk-forward (fit before 2025-06-01, test on ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.n_test) + ' later listings): median error factor ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.median_ratio.toFixed(2) + 'x') + ', ' + (t.walk_forward === null ? 'n/a' : pct(t.walk_forward.within_2x)) + ' within a factor of two. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
         )
       ),
+      bandPanel(),
+      el('article', { class: 'panel' },
+        el('h2', { text: 'Calibration: predicted vs actual' }),
+        el('p', { class: 'sub', text: 'Every held-out fold (' + D.validation.n + '), log predicted against log actual. The shaded band is within a factor of two; the line is exact. The farthest points are the extreme-multiple peers the clean fit excludes — they stay in this plot and in the evaluation.' }),
+        scatterSvg(),
+        el('p', { class: 'sub', text: 'Horizontal: predicted, log scale. Vertical: actual, log scale.' })
+      ),
       el('article', { class: 'panel' },
         el('h2', { text: 'Farm economics, stated once' }),
-        el('p', { class: 'sub', text: 'Capital is the minimum viable tier from TVL ($500 / $200 / $75 / $25). Gas is $0.30 a transaction on low-fee chains, $6 on Ethereum. The capital charge is 5% a year on the locked capital. The assumed farmer share is 0.0005% of the expected value (an airdrop pool of about 5% shared among about 10,000 farmers); the break-even share is shown on every row so the reader can redo the math at any share. A size-aware share was measured and dropped: farmers growing with TVL (exponents 0.1, 0.25, 0.5) all cut the FARM count, because the highest-value rows are the largest protocols. Verdicts: FARM at +$50 an hour or more, THIN from $0 to $50, SKIP below $0.' })
+        el('p', { class: 'sub', text: 'Capital is the minimum viable tier from TVL ($500 / $200 / $75 / $25). Gas is priced on the cheapest chain the protocol supports ($0.30 a transaction on low-fee chains, $6 on Ethereum); the farm steps name that chain, and bridging cost to it is not modelled. The capital charge is 5% a year on the locked capital. The assumed farmer share is 0.0005% of the expected value (an airdrop pool of about 5% shared among about 10,000 farmers); the break-even share is shown on every row. A size-aware share was measured and dropped. Verdicts: FARM at +$25 an hour or more, THIN from $0 to $25, SKIP below $0. $25 an hour is a part-time farmer\u2019s hurdle (about a $50,000 full-time-equivalent wage); the bar is a judgment call, stated here, and the net $/hour on every row lets the reader re-cut the verdicts at any bar.' })
       ),
       el('article', { class: 'panel disclaimer' },
         el('h2', { text: 'Disclaimer and limits' }),

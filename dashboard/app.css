@@ -242,3 +242,10 @@ table.mini th, table.mini td { padding: 7px var(--s2); overflow-wrap: anywhere; 
 @media (prefers-reduced-motion: reduce) {
   .drawer, .drawer-scrim { animation: none; }
 }
+
+/* calibration scatter */
+.scatter{width:100%;max-width:560px;height:auto}
+.sc-band{fill:var(--accent-dim);opacity:.45}
+.sc-line{stroke:var(--ink-2);stroke-width:1}
+.sc-dot{fill:var(--accent);opacity:.55}
+.sc-tick{fill:var(--muted);font-size:9.5px}

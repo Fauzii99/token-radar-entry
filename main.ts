@@ -108,11 +108,11 @@ function run() {
     rows: build.rows.length,
     counts: radar.counts,
     ledger: radar.ledger,
-    validation: { n: v.n, rmsle: v.rmsle, naive_rmsle: v.naive_rmsle, untilted_rmsle: v.core_only_rmsle, within_2x: v.within_2x, median_ratio: v.median_ratio },
+    validation: { n: v.n, rmsle: v.rmsle, naive_rmsle: v.naive_rmsle, untilted_rmsle: v.core_only_rmsle, within_2x: v.within_2x, median_ratio: v.median_ratio, band_stats: v.band_stats, starter: v.starter },
     terms: {
       kept: t.kept, kept_count: t.kept_count + '/' + t.total_terms,
       core: t.core,
-      quadratic: t.quadratic, category: t.category, growth: t.growth, age: t.age,
+      quadratic: t.quadratic, bundle: t.bundle, category: t.category, growth: t.growth, age: t.age,
     },
     odds: {
       pi: o.pi, lambda_per_day: o.lambda_per_day, n: o.n,
