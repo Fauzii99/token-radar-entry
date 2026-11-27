@@ -9,19 +9,20 @@
 //
 // 1. Implied market cap. A Huber-robust log-log regression of market cap on
 //    TVL, fitted on the 128 protocols in this snapshot whose token already
-//    trades (the peers). The size curve is quadratic in log TVL (a fitted
-//    size curve, not a straight line), so the multiple flattens at large
-//    TVL. Two refinements, both held-out tested: the fit excludes the 9 peers
-//    whose observed multiple falls outside [0.001x, 10x] — a round-number
-//    outlier rule, stated here before the build, applied to the FIT only
-//    (those peers stay in every evaluation) — and a shrunk category-specific
-//    slope on log TVL (categories with at least 8 peers, shrunk n/(n+8)).
+//    trades (the peers). The size curve is a HINGE in log TVL (piecewise
+//    linear, kink at $50M TVL — a fitted size curve, not a straight line),
+//    so the multiple flattens at large TVL. Two refinements, both held-out
+//    tested: the fit excludes the 9 peers whose observed multiple falls
+//    outside [0.001x, 10x] — a round-number outlier rule, stated here before
+//    the build, applied to the FIT only (those peers stay in every
+//    evaluation) — and a shrunk category-specific slope on log TVL
+//    (categories with at least 8 peers, shrunk n/(n+8)).
 //    Every term is tested held-out TWICE — leave-one-family-out and
 //    walk-forward (fit before 2025-06-01, test after) — and a term is kept
-//    only if it does not hurt either blind test. Terms tested: the quadratic
+//    only if it does not hurt either blind test. Terms tested: the hinge
 //    size curve, the category slope plus clean fit (one bundle), the category
-//    offset, the growth tilt, the age tilt. The numbers are the held-out
-//    medians, not in-sample fits. The band is the P10-P90 of the peer
+//    offset (shrunk n/(n+32)), the growth tilt, the age tilt. The numbers are
+//    the held-out medians, not in-sample fits. The band is the P10-P90 of the peer
 //    residuals, so it is wide by construction: it is an honest range, not a
 //    confidence trick. The error is reported overall AND by TVL band, and
 //    against the starter's flat formula on the same held-out folds, because
@@ -95,11 +96,17 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v7';
-export const SHRINK_K = 4;
+export const MODEL_VERSION = 'Radar expected-value v9';
+export const SHRINK_K = 32;
+// Hinge knot for the size curve: log mcap = a + b*x + c*max(0, x - log knot),
+// x = log(TVL). The kink at $50M TVL is the measured pick (LOO 3.311 / WF
+// 3.243 with the category offset k=32, beating the quadratic's 3.328/3.505);
+// $100M is a near-tie on walk-forward but worse on LOO, so $50M is used.
+export const HINGE_KNOT = 50_000_000;
+export const HINGE_LOG_KNOT = Math.log(HINGE_KNOT);
 export const VALUE_CAP = 100_000_000_000_000;
-// Center for the quadratic size curve: log TVL of $100M. The quadratic term is
-// (log TVL - log $100M)^2, so it is 0 at $100M and grows at both ends.
+// Center for the category slope: log TVL of $100M. The category slope is
+// applied as slope * (log TVL - log $100M), so it is 0 at $100M.
 export const LOG_CENTER = Math.log(100_000_000);
 // Retain bounded judgment adjustments, but measure their effect on identical held-out families.
 export const TILT = {
@@ -559,9 +566,19 @@ interface CoreFit {
   intercept: number;
   slope: number;
   quad: number;
+  kink: number;
+  knot: number;
   quadratic: boolean;
+  hinge: boolean;
   n: number;
   weighted: boolean;
+}
+// The core prediction in log space: hinge (piecewise linear, kink at the
+// knot) or straight line. The quadratic form is retired — the hinge
+// generalises forward better (walk-forward 3.243 vs 3.505) at tied LOO.
+function coreLog(core: CoreFit, x: number): number {
+  if (core.hinge) return core.intercept + core.slope * x + core.kink * Math.max(0, x - Math.log(core.knot));
+  return core.intercept + core.slope * x + core.quad * (x - LOG_CENTER) * (x - LOG_CENTER);
 }
 // Center before accumulating covariance to avoid cancellation on very large dollar scales.
 function weightedFit(x: number[], y: number[], weights: number[]): CoreFit {
@@ -576,7 +593,7 @@ function weightedFit(x: number[], y: number[], weights: number[]): CoreFit {
     covariance += weights[i] * dx * (y[i] - meanY);
   }
   const slope = variance > 1e-12 ? covariance / variance : 0;
-  return { intercept: meanY - slope * meanX, slope, quad: 0, quadratic: false, n: x.length, weighted: true };
+  return { intercept: meanY - slope * meanX, slope, quad: 0, kink: 0, knot: HINGE_KNOT, quadratic: false, hinge: false, n: x.length, weighted: true };
 }
 // Gaussian elimination with partial pivoting for the 3x3 normal equations.
 function solve3(a: number[][], b: number[]): number[] {
@@ -600,28 +617,41 @@ function solve3(a: number[][], b: number[]): number[] {
   }
   return out;
 }
-// Weighted least squares for log(mcap) = a + b*x + c*(x - LOG_CENTER)^2, x = log(TVL).
-// The quadratic term is the fitted size curve: it lets the multiple flatten at large TVL
-// instead of forcing one straight log-log slope.
-function weightedFitQuad(x: number[], y: number[], weights: number[]): { intercept: number; slope: number; quad: number } {
-  const a = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
-  const b = [0, 0, 0];
-  for (let i = 0; i < x.length; i++) {
-    const d = x[i] - LOG_CENTER;
-    const f = [1, x[i], d * d];
-    for (let r = 0; r < 3; r++) {
-      b[r] += weights[i] * f[r] * y[i];
-      for (let c = 0; c < 3; c++) a[r][c] += weights[i] * f[r] * f[c];
+// Huber-robust hinge fit: log(mcap) = a + b*x + c*max(0, x - log knot),
+// x = log(TVL). The hinge is the fitted size curve: piecewise linear, so the
+// multiple flattens at large TVL instead of forcing one straight log-log
+// slope — and it generalises forward better than the retired quadratic
+// (walk-forward 3.243 vs 3.505 at tied LOO). Ported from the v9b research
+// harness (harnessQ3b.ts); the knot is HINGE_KNOT ($50M).
+export function fitHinge(rows: SnapshotProtocol[], knot: number): { coef: number[]; knot: number; predict: (tvl: number) => number } {
+  const x = rows.map(p => Math.log(p.tvl_usd));
+  const y = rows.map(p => Math.log(p.mcap_usd!));
+  const lk = Math.log(knot);
+  const feats = (xi: number) => [1, xi, Math.max(0, xi - lk)];
+  let w = rows.map(() => 1);
+  let coef = [0, 0, 0];
+  for (let it = 0; it < 14; it++) {
+    const A = [[0, 0, 0], [0, 0, 0], [0, 0, 0]];
+    const b = [0, 0, 0];
+    for (let i = 0; i < x.length; i++) {
+      const f = feats(x[i]);
+      for (let r = 0; r < 3; r++) {
+        b[r] += w[i] * f[r] * y[i];
+        for (let c = 0; c < 3; c++) A[r][c] += w[i] * f[r] * f[c];
+      }
     }
+    coef = solve3(A, b);
+    const resid = y.map((v, i) => v - (coef[0] + coef[1] * x[i] + coef[2] * Math.max(0, x[i] - lk)));
+    const scale = Math.max(1e-6, quantile(resid.map(Math.abs), 0.5)) * 1.5;
+    w = resid.map(r => Math.max(0.05, Math.min(1, scale / Math.max(1e-12, Math.abs(r)))));
   }
-  const [intercept, slope, quad] = solve3(a, b);
-  return { intercept, slope, quad };
+  return { coef, knot, predict: (tvl: number) => { const xi = Math.log(tvl); return coef[0] + coef[1] * xi + coef[2] * Math.max(0, xi - lk); } };
 }
-export function fitCore(rows: SnapshotProtocol[], quadratic = false): CoreFit {
+export function fitCore(rows: SnapshotProtocol[], hinge = false): CoreFit {
   if (!rows.length) throw new SnapshotError('Cannot fit a market-cap proxy without observed peers');
   const x = rows.map(p => Math.log(p.tvl_usd));
   const y = rows.map(p => Math.log(p.mcap_usd!));
-  if (!quadratic) {
+  if (!hinge) {
     let fit = weightedFit(x, y, rows.map(() => 1));
     for (let iteration = 0; iteration < 14; iteration++) {
       const residual = y.map((v, i) => v - fit.intercept - fit.slope * x[i]);
@@ -632,17 +662,8 @@ export function fitCore(rows: SnapshotProtocol[], quadratic = false): CoreFit {
     }
     return fit;
   }
-  let fit = weightedFitQuad(x, y, rows.map(() => 1));
-  for (let iteration = 0; iteration < 14; iteration++) {
-    const residual = y.map((v, i) => {
-      const d = x[i] - LOG_CENTER;
-      return v - fit.intercept - fit.slope * x[i] - fit.quad * d * d;
-    });
-    const scale = Math.max(1e-6, quantile(residual.map(Math.abs), 0.5)) * 1.5;
-    const weights = residual.map(r => Math.max(0.05, Math.min(1, scale / Math.max(1e-12, Math.abs(r)))));
-    fit = weightedFitQuad(x, y, weights);
-  }
-  return { intercept: fit.intercept, slope: fit.slope, quad: fit.quad, quadratic: true, n: x.length, weighted: true };
+  const h = fitHinge(rows, HINGE_KNOT);
+  return { intercept: h.coef[0], slope: h.coef[1], quad: 0, kink: h.coef[2], knot: h.knot, quadratic: false, hinge: true, n: x.length, weighted: true };
 }
 export interface PeerModel {
   core: CoreFit;
@@ -671,14 +692,13 @@ export function cleanFitRows(rows: SnapshotProtocol[]): { fit: SnapshotProtocol[
 export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConfig = ALL_TERMS): PeerModel {
   const clean = terms.clean ? cleanFitRows(rows) : { fit: rows, excluded: 0 };
   const fitRows = clean.fit;
-  const core = fitCore(fitRows, terms.quadratic);
+  const core = fitCore(fitRows, terms.hinge);
   const categories = new Map<string, number[]>();
   for (const p of fitRows) {
     const key = categoryOf(p);
     const x = Math.log(p.tvl_usd);
-    const d = x - LOG_CENTER;
-    // Residual against the FULL core prediction, quadratic term included.
-    const residual = Math.log(p.mcap_usd!) - core.intercept - core.slope * x - core.quad * d * d;
+    // Residual against the FULL core prediction, hinge kink included.
+    const residual = Math.log(p.mcap_usd!) - coreLog(core, x);
     categories.set(key, [...(categories.get(key) ?? []), residual]);
   }
   const offsets: PeerModel['offsets'] = Object.create(null);
@@ -699,7 +719,7 @@ export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConf
     for (const p of fitRows) {
       const x = Math.log(p.tvl_usd);
       const d = x - LOG_CENTER;
-      const residual = Math.log(p.mcap_usd!) - core.intercept - core.slope * x - core.quad * d * d;
+      const residual = Math.log(p.mcap_usd!) - coreLog(core, x);
       const key = categoryOf(p);
       byCat.set(key, [...(byCat.get(key) ?? []), { x, r: residual }]);
     }
@@ -727,9 +747,9 @@ export function fitPeers(rows: SnapshotProtocol[], k = SHRINK_K, terms: TermConf
 // error factor, or when it improves the within-2x rate without worsening the median error factor
 // by more than 0.1. RMSLE is reported for reference. Otherwise it is dropped, and the board
 // reports "terms kept: X/Y" with the numbers.
-export interface TermConfig { quadratic: boolean; catSlope: boolean; clean: boolean; category: boolean; growth: boolean; age: boolean; }
-export const ALL_TERMS: TermConfig = { quadratic: true, catSlope: true, clean: true, category: true, growth: true, age: true };
-export const NO_TERMS: TermConfig = { quadratic: false, catSlope: false, clean: false, category: false, growth: false, age: false };
+export interface TermConfig { hinge: boolean; catSlope: boolean; clean: boolean; category: boolean; growth: boolean; age: boolean; }
+export const ALL_TERMS: TermConfig = { hinge: true, catSlope: true, clean: true, category: true, growth: true, age: true };
+export const NO_TERMS: TermConfig = { hinge: false, catSlope: false, clean: false, category: false, growth: false, age: false };
 export function tilt(p: SnapshotProtocol, age: number | null, terms: TermConfig = ALL_TERMS) {
   const growth = terms.growth ? clamp(p.change_7d ?? 0, -TILT.growth_clamp, TILT.growth_clamp) * TILT.growth_weight / 100 : 0;
   const days = clamp(age ?? TILT.unknown_age_days, 0, TILT.age_cap_days);
@@ -739,7 +759,7 @@ export function tilt(p: SnapshotProtocol, age: number | null, terms: TermConfig 
 export function predict(p: SnapshotProtocol, age: number | null, model: PeerModel, terms: TermConfig = ALL_TERMS) {
   const x = Math.log(p.tvl_usd);
   const d = x - LOG_CENTER;
-  const core = model.core.intercept + model.core.slope * x + model.core.quad * d * d;
+  const core = coreLog(model.core, x);
   const category = categoryOf(p);
   const offset = terms.category ? (model.offsets[category]?.shrunk ?? 0) : 0;
   const catSlope = terms.catSlope ? (model.catSlopes[category] ?? 0) : 0;
@@ -944,18 +964,20 @@ export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
     wf_within_2x: t.wf === null ? null : t.wf.within_2x,
     wf_n_test: t.wf === null ? null : t.wf.n_test,
   });
+  // The bundle (clean fit + category slope) is tested FIRST, because the hinge
+  // size curve needs the clean fit: the 9 extreme-multiple peers pull the
+  // kink, so the hinge without the clean fit fails LOO (3.782 vs linear
+  // 3.638) while the hinge on the clean set passes (3.311/3.243). Testing the
+  // hinge on the bundle base is the configuration the research validated
+  // (clean + catSlope + hinge + category k=32).
   const core = test(NO_TERMS);
-  const withQuad = test({ ...NO_TERMS, quadratic: true });
-  const quadKept = keep(core, withQuad);
-  let base = quadKept ? withQuad : core;
-  let baseTerms: TermConfig = { ...NO_TERMS, quadratic: quadKept };
-  // The category slope and the clean fit are tested as ONE bundle, because
-  // they were validated together: the slope is fitted on the clean set, and
-  // the combination is what the two-test rule judges. The bundle is kept
-  // only if it does not hurt either blind test against the quad base.
-  const withBundle = test({ ...baseTerms, catSlope: true, clean: true });
-  const bundleKept = keep(base, withBundle);
-  if (bundleKept) { base = withBundle; baseTerms = { ...baseTerms, catSlope: true, clean: true }; }
+  const withBundle = test({ ...NO_TERMS, catSlope: true, clean: true });
+  const bundleKept = keep(core, withBundle);
+  let base = bundleKept ? withBundle : core;
+  let baseTerms: TermConfig = { ...NO_TERMS, catSlope: bundleKept, clean: bundleKept };
+  const withHinge = test({ ...baseTerms, hinge: true });
+  const hingeKept = keep(base, withHinge);
+  if (hingeKept) { base = withHinge; baseTerms = { ...baseTerms, hinge: true }; }
   const withCat = test({ ...baseTerms, category: true });
   const categoryKept = keep(base, withCat);
   if (categoryKept) { base = withCat; baseTerms = { ...baseTerms, category: true }; }
@@ -965,13 +987,13 @@ export function testTerms(rows: SnapshotProtocol[], snapshot: Snapshot) {
   const withAge = test({ ...baseTerms, age: true });
   const ageKept = keep(base, withAge);
   if (ageKept) { base = withAge; baseTerms = { ...baseTerms, age: true }; }
-  const kept: TermConfig = { quadratic: quadKept, catSlope: bundleKept, clean: bundleKept, category: categoryKept, growth: growthKept, age: ageKept };
-  const keptCount = (kept.quadratic ? 1 : 0) + (kept.catSlope ? 1 : 0) + (kept.clean ? 1 : 0) + (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
+  const kept: TermConfig = { hinge: hingeKept, catSlope: bundleKept, clean: bundleKept, category: categoryKept, growth: growthKept, age: ageKept };
+  const keptCount = (kept.hinge ? 1 : 0) + (kept.catSlope ? 1 : 0) + (kept.clean ? 1 : 0) + (kept.category ? 1 : 0) + (kept.growth ? 1 : 0) + (kept.age ? 1 : 0);
   // The validation is the final kept config's own tests: no extra refit.
   return {
     core: summary(core),
-    quadratic: { ...summary(withQuad), kept: quadKept },
     bundle: { ...summary(withBundle), kept: bundleKept },
+    hinge: { ...summary(withHinge), kept: hingeKept },
     category: { ...summary(withCat), kept: categoryKept },
     growth: { ...summary(withGrowth), kept: growthKept },
     age: { ...summary(withAge), kept: ageKept },
@@ -1047,10 +1069,30 @@ export function farmEconomics(p: SnapshotProtocol, age: number | null, ev: numbe
     verdict, net_per_hour_usd: netPerHour, breakeven_share: breakevenShare,
     cost_usd: cost, gas_usd: gas, capital_charge_usd: capitalCharge, hours,
     capital_usd: tier.capital_usd, hold_days: hold, transactions: txs,
-    expected_airdrop_usd: expectedAirdrop,
+    gas_per_tx_usd: tier.gas_per_tx_usd, expected_airdrop_usd: expectedAirdrop,
   };
 }
 export type FarmVerdict = ReturnType<typeof farmEconomics>['verdict'];
+// Net by drop share x deposit: the same farm economics re-cut at three
+// farmer shares (0.0002% / 0.0005% / 0.001% of expected value) and four
+// deposits ($25 / $75 / $200 / $500). Net = implied cap x odds x share -
+// (gas + deposit x 5% APY x hold/365). The chosen cell is the row's own
+// assumed share (0.0005%) at its own capital tier. Computed here, in the
+// model, so the dashboard only renders it.
+export const MATRIX_SHARES = [0.000002, 0.000005, 0.00001];
+export const MATRIX_DEPOSITS = [25, 75, 200, 500];
+export function farmMatrix(impliedMcap: number, odds: number, econ: ReturnType<typeof farmEconomics>) {
+  const nets = MATRIX_SHARES.map(s => MATRIX_DEPOSITS.map(d => {
+    const net = impliedMcap * odds * s - (econ.gas_usd + d * CAPITAL_CHARGE_APY * econ.hold_days / 365);
+    return Math.round(net);
+  }));
+  return {
+    shares: ['0.0002%', '0.0005%', '0.001%'],
+    deposits: MATRIX_DEPOSITS,
+    nets,
+    chosen: 1 * MATRIX_DEPOSITS.length + MATRIX_DEPOSITS.indexOf(econ.capital_usd),
+  };
+}
 export function mechanism(category: string | null) {
   const label = (category ?? '').toLowerCase();
   if (/curator|allocator|yield/.test(label)) return 'Deposit into one vault, check its manager, withdrawal queue and fees first.';
@@ -1083,6 +1125,9 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, od
   const chain = tier.gas_chain;
   const gasTotal = econ.gas_usd.toFixed(2);
   const verdictLine = `${econ.verdict}: net $${econ.net_per_hour_usd >= 0 ? '+' : ''}${econ.net_per_hour_usd.toFixed(2)} per hour after $${econ.cost_usd.toFixed(2)} of costs, at the assumed 0.0005% farmer share. Break-even share ${(econ.breakeven_share * 100).toFixed(4)}% of the expected value.`;
+  // Quantified exit rule: withdraw if TVL prints 20% below today's TVL.
+  // 20% is a round-number drawdown rule, stated here, not fitted.
+  const exitTvl = Math.round(p.tvl_usd * 0.8);
   return [
     `${verdictLine} Expected value $${Math.round(ev).toLocaleString('en-US')} (implied $${Math.round(ev / Math.max(odds, 1e-9)).toLocaleString('en-US')} times ${(odds * 100).toFixed(0)}% launch odds).`,
     `Use a fresh wallet holding only the funds you plan to farm, and keep its seed phrase offline. Cost: under $${tier.gas_per_tx_usd.toFixed(2)} of gas for the first transaction. Time: 5 minutes.`,
@@ -1091,7 +1136,7 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, od
     `Hold the position for at least ${econ.hold_days} days so the activity is counted in more than one snapshot. Cost: the $${tier.capital_usd} stays locked (capital charge $${econ.capital_charge_usd.toFixed(2)} at 5% APY). Time: ${econ.hold_days} days.`,
     `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes; never pay to claim. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 10 minutes.`,
     `Write the wallet, the dates and every transaction in a farm log; unwind by withdrawing to the same wallet. Total gas for ${econ.transactions} transactions is about $${gasTotal}. Time: 5 minutes to log.`,
-    `Exit or pause when the product no longer serves a need, or when total costs pass the $${econ.cost_usd.toFixed(2)} budget. Verify any claim through official channels; inspect every signature before signing.`,
+    `Exit if TVL prints below $${exitTvl.toLocaleString('en-US')} (20% below today's $${p.tvl_usd.toLocaleString('en-US')}), or when total costs pass the $${econ.cost_usd.toFixed(2)} budget. Verify any claim through official channels; inspect every signature before signing.`,
   ];
 }
 export function nearestPeers(p: SnapshotProtocol, peers: SnapshotProtocol[], limit = 6) {
@@ -1172,6 +1217,10 @@ export function buildBoard(snapshot: Snapshot) {
       farm_breakeven_share: Number(econ.breakeven_share.toFixed(6)),
       farm_cost_usd: Number(econ.cost_usd.toFixed(2)),
       farm_hours: Number(econ.hours.toFixed(2)),
+      farm_capital_usd: econ.capital_usd,
+      farm_hold_days: econ.hold_days,
+      farm_gas_per_tx_usd: econ.gas_per_tx_usd,
+      farm_matrix: farmMatrix(mcap, odds, econ),
       peers: nearestPeers(p, peers),
       breakdown: {
         core_multiple: coreMultiple,

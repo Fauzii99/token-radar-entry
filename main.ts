@@ -112,7 +112,7 @@ function run() {
     terms: {
       kept: t.kept, kept_count: t.kept_count + '/' + t.total_terms,
       core: t.core,
-      quadratic: t.quadratic, bundle: t.bundle, category: t.category, growth: t.growth, age: t.age,
+      hinge: t.hinge, bundle: t.bundle, category: t.category, growth: t.growth, age: t.age,
     },
     odds: {
       pi: o.pi, lambda_per_day: o.lambda_per_day, n: o.n,
