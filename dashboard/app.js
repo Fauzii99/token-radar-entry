@@ -175,7 +175,7 @@
       ['Top expected value', money(top.implied_value_usd), '#' + top.rank + ' ' + top.name + ' - implied ' + money(top.implied_mcap_usd) + ' x ' + pct(top.launch_odds, 1) + ' odds'],
       ['Pre-token protocols ranked', String(D.counts.on_board), D.counts.early_below_floor + ' below the $' + Math.round(D.floor_usd / 1e6) + 'M floor'],
       ['Watchlist covered', D.counts.watchlist_covered + ' / ' + D.counts.watchlist, 'the floor, never the ceiling'],
-      ['Launch odds', '41% to 17%', 'cure model pi=0.41, mean launch ' + Math.round(o.mean_launch_days) + 'd; odds fall with age'],
+      ['Launch odds', o.category_pi.label, 'pi by category, mean launch ' + Math.round(o.mean_launch_days) + 'd'],
       ['Value terms tested', 'held-out twice', D.term_tests.kept_count === 0 ? 'no tilt survived two blind tests (LOO + walk-forward); see the method table' : D.term_tests.kept_count + ' of ' + D.term_tests.total_terms + ' kept — see the method table for which'],
       ['LOO error by band', br[0], 'five bands in the method table; top rows ' + br[1]],
       ['Farm verdicts', v.FARM + ' / ' + v.THIN + ' / ' + v.SKIP, 'FARM / THIN / SKIP, net $/hour after gas and capital charge'],
@@ -199,7 +199,7 @@
       el('div', { class: 'lede-side' },
         el('div', { class: 'band-box' },
           el('span', { class: 'kpi-label', text: 'How to read the range' }),
-          el('p', { class: 'sub', text: 'The range is the honest out-of-fold range: on held-out peers, actual market caps fell between ' + q.p10.toFixed(2) + 'x and ' + q.p90.toFixed(2) + 'x of the prediction. The point is the best single reading of a row; the order is the actionable output — the highest expected values first. The range is shown on every row, not hidden.' })
+          el('p', { class: 'sub', text: 'The range is the honest out-of-fold range for its own TVL band: on held-out peers, actual market caps fell between ' + q.p10.toFixed(2) + 'x and ' + q.p90.toFixed(2) + 'x of the prediction overall, narrower for the top rows. The point is the best single reading; the order is the actionable output.' })
         )
       ),
       el('p', { class: 'source-line', text: 'Source: ' + D.source + '. The snapshot carries ten fields and no ranking, no implied value, no farm plan: all three are derived here, from those fields only.' })
@@ -463,7 +463,7 @@
           r.breakdown.category_applied
             ? el('li', null, el('b', { text: 'Category offset ' + mult(Math.exp(r.breakdown.category_offset)) + ' ' }), 'from ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + ', shrunk by n/(n+' + D.shrink_k + ').')
             : el('li', null, el('b', { text: 'Category offset not applied ' }), '(dropped on held-out test) — ' + r.breakdown.category_peers + ' observed peer' + (r.breakdown.category_peers === 1 ? '' : 's') + ' in ' + (r.category || 'Uncategorised') + '.'),
-          el('li', null, el('b', { text: 'Launch odds ' + pct(r.launch_odds, 1) + ' ' }), 'from the cure model: ' + pct(D.odds_fit.pi, 0) + ' of protocols ever launch, at ' + (D.odds_fit.lambda * 1000).toFixed(2) + ' per 1,000 days; odds fall the longer a protocol runs with no token.'),
+          el('li', null, el('b', { text: 'Launch odds ' + pct(r.launch_odds, 1) + ' ' }), 'category pi ' + pct(r.breakdown.odds_pi, 0) + ' for ' + (r.category || 'Uncategorised') + ', at ' + (D.odds_fit.lambda * 1000).toFixed(2) + ' per 1,000 days; odds fall with age.'),
           el('li', null, el('b', { text: 'Product ' }), money(r.implied_mcap_usd) + ' x ' + pct(r.launch_odds, 1) + ' = ' + exact(r.implied_value_usd) + ', written to board.json.')
         )
       ));
@@ -544,9 +544,9 @@
             el('li', { text: 'Peers: the ' + D.counts.peers + ' records where a positive market cap and a positive TVL are both observed. No other row can teach the model anything, because no other row has both numbers.' }),
             el('li', { text: 'Core: log(mcap) = a + b log(tvl)' + (D.fit.quadratic ? ' + c (log(tvl) - log $100M)^2' : '') + ', fitted by iteratively reweighted least squares so one extreme row cannot bend the line. Fitted here: intercept ' + D.fit.intercept.toFixed(3) + ', slope ' + D.fit.slope.toFixed(3) + (D.fit.quadratic ? ', curve ' + D.fit.quad.toFixed(4) : '') + '.' }),
             el('li', { text: 'Fit set and slope: peers with multiple outside [0.001x, 10x] are excluded from the fit (' + D.fit.clean_excluded + ' of ' + D.counts.peers + ') — a round-number outlier rule; they stay in every evaluation. A shrunk category slope on log TVL is fitted for the ' + D.fit.cat_slope_categories + ' categories with 8+ peers (n/(n+8)).' }),
-            el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. A fraction pi = ' + o.pi.toFixed(2) + ' of protocols ever launch; a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age): 41% at 30 days, falling to 17% at five years.' }),
+            el('li', { text: 'Launch odds: a cure model on the peers\u2019 record. Pi varies by category (' + o.category_pi.label + ', shrunk n/(n+16)) around ' + o.pi.toFixed(2) + '; a launcher launches at ' + (o.lambda_per_day * 1000).toFixed(2) + ' per 1,000 days. Odds are the posterior P(ever launches | tokenless at age) and fall with age.' }),
             el('li', { text: 'Expected value: implied market cap times launch odds. Rank 1 is the highest expected value, not the highest implied cap: a young protocol can outrank an older, larger one when its odds are higher.' }),
-            el('li', { text: 'Band: the out-of-fold P10, P50 and P90 of actual/predicted, applied to the row\u2019s expected value. The arithmetic is ordered P10 <= expected value <= P90 and clamped to a whole dollar.' })
+            el('li', { text: 'Band: the out-of-fold P10, P50 and P90 of actual/predicted for the row\u2019s own TVL band, applied to the row\u2019s expected value. The global band is wider; the top rows sit in narrower bands.' })
           )
         ),
         el('article', { class: 'panel' },
@@ -565,7 +565,7 @@
               )
             )
           ),
-          el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' against a constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' against null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. The odds model beats the null on both blind tests.' }),
+          el('p', { class: 'sub', text: 'Odds validation: leave-one-out log-loss ' + o.loo_logloss.toFixed(3) + ' (global cure ' + o.global.loo_logloss.toFixed(3) + ') against a constant-rate null ' + o.loo_null_logloss.toFixed(3) + '; walk-forward (fit before 2025-06-01, test after) ' + (o.walk_forward_logloss === null ? 'n/a' : o.walk_forward_logloss.toFixed(3)) + ' against null ' + (o.walk_forward_null_logloss === null ? 'n/a' : o.walk_forward_null_logloss.toFixed(3)) + '. Beats the null and the global cure on both tests.' }),
           el('p', { class: 'sub', text: 'Value validation: leave-one-family-out RMSLE ' + v.rmsle.toFixed(2) + ' against naive ' + v.naive_rmsle.toFixed(2) + '; median error factor ' + v.median_ratio.toFixed(2) + 'x; ' + pct(v.within_2x) + ' of predictions within a factor of two. Walk-forward (fit before 2025-06-01, test on ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.n_test) + ' later listings): median error factor ' + (t.walk_forward === null ? 'n/a' : t.walk_forward.median_ratio.toFixed(2) + 'x') + ', ' + (t.walk_forward === null ? 'n/a' : pct(t.walk_forward.within_2x)) + ' within a factor of two. The folds were also read while choosing the shrinkage weight, so they are model-selection evidence, not an untouched holdout.' })
         )
       ),

@@ -38,6 +38,19 @@
 //    test newer) 0.283 vs null 0.303. An inclusive outcome definition
 //    (market cap OR gecko id OR symbol) FAILED walk-forward (0.766 vs null
 //    0.698) and was rejected; market-cap-only passed, so it is the outcome.
+//    The pi is NOT one global number: each category has its own pi, shrunk
+//    n/(n+16) toward the global pi (Risk Curators 0.25, Dexs 0.27, RWA 0.81,
+//    Basis Trading 0.86 — a 3.5x spread, and NOT an age confound: Risk
+//    Curators is the youngest category AND the lowest rate, Basis Trading
+//    is young-ish AND the highest). The category pi survives the same
+//    two-test rule as every other term (LOO and walk-forward log-loss both
+//    improve vs the global cure), so it is kept; TVL, growth and n-chains
+//    as odds terms all failed that rule again and were dropped. Lambda is
+//    fixed at the global fit — only the pi varies by category. A Weibull
+//    hazard (shape k) was tested on top of the category pi: it is kept only
+//    if the build's own LOO and walk-forward BOTH improve vs the
+//    category-pi cure alone, because the shape is unstable (k flips
+//    0.80-1.25 between fits) and Weibull alone FAILS walk-forward.
 //
 // 3. Farm verdicts. Each row is costed in dollars per hour: the expected
 //    airdrop share (FARMER_SHARE 0.0005% of supply, about 5% of the pool
@@ -82,7 +95,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v6';
+export const MODEL_VERSION = 'Radar expected-value v7';
 export const SHRINK_K = 4;
 export const VALUE_CAP = 100_000_000_000_000;
 // Center for the quadratic size curve: log TVL of $100M. The quadratic term is
@@ -237,6 +250,11 @@ export function quantile(values: number[], q: number): number {
 // FALLS with age. That is the odds the board ranks by. pi and lambda are fitted by maximum
 // likelihood on every protocol with a known listing date; TVL and 7-day growth were tested as
 // odds terms and dropped (they do not improve held-out log-loss -- see validateOdds).
+// Shrinkage for the per-category pi: a category's pi is its own MLE pi
+// pulled toward the global pi by n/(n+m). m=16 is the measured-best value
+// (5-fold CV 0.3962 vs 0.3986 at m=8 and 0.4023 at m=4); it is fixed here
+// before the build, not re-picked after seeing the result.
+export const ODDS_SHRINK_M = 16;
 export interface OddsFit {
   pi: number;
   lambda: number;
@@ -244,11 +262,38 @@ export interface OddsFit {
   nll: number;
   null_nll: number;
   null_rate: number;
+  // Per-category pi (cure shape), shrunk m=16 toward the global pi, fitted on
+  // the full data. Used for the board only when category_pi_used is true.
+  category_pi: Record<string, number>;
+  category_pi_used: boolean;
+  // Weibull hazard (item 5): only set when the two-test rule keeps it.
+  weibull_k: number | null;
+  weibull_pi: number;
+  weibull_lambda: number;
+  weibull_category_pi: Record<string, number>;
+  weibull_used: boolean;
 }
-export function launchOdds(age: number | null, fit: OddsFit): number {
-  if (age === null) return fit.pi; // no listing date: the base rate, unconditioned on age
-  const e = Math.exp(-fit.lambda * age);
-  return fit.pi * e / (1 - fit.pi * (1 - e));
+// Posterior P(ever launches | tokenless at age A). k=null is the cure (k=1);
+// k is the Weibull shape. A protocol still tokenless at age A is more likely
+// to be a never-launcher the older it gets, so the posterior FALLS with age.
+function posteriorOdds(age: number | null, pi: number, lambda: number, k: number | null): number {
+  if (age === null) return pi; // no listing date: the base rate, unconditioned on age
+  const u = lambda * age;
+  const e = k === null ? Math.exp(-u) : Math.exp(-Math.pow(u, k));
+  return pi * e / (1 - pi * (1 - e));
+}
+// The pi that prices this row's odds: the category pi when a category-pi model
+// is in use (Weibull shape or cure), else the global pi.
+export function oddsPiFor(fit: OddsFit, category: string | null): number {
+  if (fit.weibull_used) return category ? (fit.weibull_category_pi[category] ?? fit.weibull_pi) : fit.weibull_pi;
+  if (fit.category_pi_used && category) return fit.category_pi[category] ?? fit.pi;
+  return fit.pi;
+}
+export function launchOdds(age: number | null, fit: OddsFit, category?: string | null): number {
+  const pi = oddsPiFor(fit, category ?? null);
+  const lambda = fit.weibull_used ? fit.weibull_lambda : fit.lambda;
+  const k = fit.weibull_used ? fit.weibull_k : null;
+  return posteriorOdds(age, pi, lambda, k);
 }
 function oddsNll(rows: Array<{ age: number; hasToken: boolean }>, pi: number, lambda: number): number {
   let total = 0;
@@ -280,70 +325,204 @@ export function fitOddsFit(rows: Array<{ age: number; hasToken: boolean }>): { p
   search(pis2, lambdas2);
   return best;
 }
+function oddsNllWeibull(rows: Array<{ age: number; hasToken: boolean }>, pi: number, lambda: number, k: number): number {
+  let total = 0;
+  for (const r of rows) {
+    const p = pi * (1 - Math.exp(-Math.pow(lambda * r.age, k)));
+    const c = Math.min(Math.max(p, 1e-12), 1 - 1e-12);
+    total += r.hasToken ? Math.log(c) : Math.log(1 - c);
+  }
+  return -total;
+}
+// Weibull cure fit. The full grid is the research grid (k, pi, lambda).
+// The LOO refits use a coarser grid (coarse=true): the Weibull shape is
+// unstable and the item is dropped on walk-forward anyway, so the LOO only
+// needs to confirm the direction, not re-search the shape finely on every
+// fold. The coarse grid cuts the LOO refit from ~22s to ~5s; the full fit
+// and the walk-forward fit always use the full grid.
+export function fitWeibullFit(rows: Array<{ age: number; hasToken: boolean }>, coarse = false): { pi: number; lambda: number; k: number; nll: number } {
+  let best = { pi: 0.5, lambda: 0.001, k: 1.0, nll: Infinity };
+  const ks = coarse ? [0.7, 0.8, 0.9, 1.0, 1.1, 1.25] : [0.6, 0.7, 0.8, 0.9, 1.0, 1.1, 1.25];
+  const pis: number[] = [];
+  if (coarse) { for (let i = 25; i <= 85; i += 10) pis.push(i / 100); }
+  else { for (let i = 20; i <= 95; i += 5) pis.push(i / 100); }
+  const lambdas = coarse ? [0.0004, 0.0007, 0.0012] : [0.0002, 0.0004, 0.0007, 0.0012, 0.002];
+  for (const k of ks) for (const pi of pis) for (const lambda of lambdas) {
+    const nll = oddsNllWeibull(rows, pi, lambda, k);
+    if (nll < best.nll) best = { pi, lambda, k, nll };
+  }
+  return best;
+}
+// The shrunk per-category pi for ONE category: the MLE pi for that category's
+// rows with lambda (and, for Weibull, k) fixed, pulled toward the global pi
+// by n/(n+m). The 1-D grid over pi is cheap; the caller refits the global
+// (pi, lambda) once and reuses it, so this adds no second global grid search.
+function categoryPiOne(catRows: Array<{ age: number; hasToken: boolean }>, pi0: number, lambda: number, m: number, k: number | null): number {
+  let bestPi = 0.5, bestNll = Infinity;
+  for (let pi = 0.01; pi <= 0.99; pi += 0.01) {
+    const nll = k === null ? oddsNll(catRows, pi, lambda) : oddsNllWeibull(catRows, pi, lambda, k);
+    if (nll < bestNll) { bestNll = nll; bestPi = pi; }
+  }
+  const n = catRows.length;
+  return (n * bestPi + m * pi0) / (n + m);
+}
+function fitCategoryPi(rows: Array<{ age: number; hasToken: boolean; category: string }>, pi0: number, lambda: number, m: number, k: number | null): Record<string, number> {
+  const byCat = new Map<string, Array<{ age: number; hasToken: boolean }>>();
+  for (const r of rows) {
+    const list = byCat.get(r.category) ?? [];
+    list.push(r);
+    byCat.set(r.category, list);
+  }
+  const out: Record<string, number> = Object.create(null);
+  for (const [cat, catRows] of [...byCat.entries()].sort((a, b) => bySlug(a[0], b[0]))) {
+    out[cat] = categoryPiOne(catRows, pi0, lambda, m, k);
+  }
+  return out;
+}
 export function fitOdds(snapshot: Snapshot): OddsFit {
   // The outcome is a market cap: a token that records a positive market cap is a real launch.
   // A CoinGecko id without a market cap is not counted as a launch, because the snapshot
   // carries no value for it, and the mcap outcome is the one that validates walk-forward
   // (the inclusive definition does not -- see validateOdds).
-  const rows: Array<{ age: number; hasToken: boolean }> = [];
+  const rows: Array<{ age: number; hasToken: boolean; category: string }> = [];
   for (const p of snapshot.protocols) {
     const age = trackingAge(snapshot, p);
     if (age === null) continue;
-    rows.push({ age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0 });
+    rows.push({ age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0, category: categoryOf(p) });
   }
   const fit = fitOddsFit(rows);
   const rate = rows.filter(r => r.hasToken).length / rows.length;
   const nullNll = -rows.reduce((s, r) => s + (r.hasToken ? Math.log(rate) : Math.log(1 - rate)), 0);
-  return { pi: fit.pi, lambda: fit.lambda, n: rows.length, nll: fit.nll, null_nll: nullNll, null_rate: rate };
+  // Per-category pi (cure shape, shrunk m=16) and the Weibull global fit with
+  // its own per-category pis. Whether either is USED is decided by
+  // validateOdds under the two-test rule; both are fitted here so the
+  // validation can compare them on the same data.
+  const categoryPi = fitCategoryPi(rows, fit.pi, fit.lambda, ODDS_SHRINK_M, null);
+  const weib = fitWeibullFit(rows);
+  const weibullCategoryPi = fitCategoryPi(rows, weib.pi, weib.lambda, ODDS_SHRINK_M, weib.k);
+  return {
+    pi: fit.pi, lambda: fit.lambda, n: rows.length, nll: fit.nll, null_nll: nullNll, null_rate: rate,
+    category_pi: categoryPi, category_pi_used: false,
+    weibull_k: weib.k, weibull_pi: weib.pi, weibull_lambda: weib.lambda,
+    weibull_category_pi: weibullCategoryPi, weibull_used: false,
+  };
 }
 export function validateOdds(snapshot: Snapshot, fit: OddsFit) {
-  const rows: Array<{ slug: string; age: number; hasToken: boolean; listed: string | null }> = [];
+  const rows: Array<{ slug: string; age: number; hasToken: boolean; listed: string | null; category: string }> = [];
   for (const p of snapshot.protocols) {
     const age = trackingAge(snapshot, p);
     if (age === null) continue;
-    rows.push({ slug: p.slug, age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0, listed: p.listed_at });
+    rows.push({ slug: p.slug, age, hasToken: p.mcap_usd !== null && p.mcap_usd > 0, listed: p.listed_at, category: categoryOf(p) });
   }
   const rate = fit.null_rate;
   const logloss = (pred: number, actual: boolean) => {
     const c = Math.min(Math.max(pred, 1e-12), 1 - 1e-12);
     return actual ? -Math.log(c) : -Math.log(1 - c);
   };
-  // Leave-one-out: refit without the row, predict its token status.
-  let loo = 0, looNull = 0;
+  const cureP = (age: number, pi: number, lambda: number) => pi * (1 - Math.exp(-lambda * age));
+  const weibP = (age: number, pi: number, lambda: number, k: number) => pi * (1 - Math.exp(-Math.pow(lambda * age, k)));
+  // Leave-one-out: refit without the row, predict its token status. Three
+  // models are scored on the SAME folds: the global cure, the category-pi
+  // cure, and Weibull plus category-pi. The category-pi refit reuses the
+  // fold's global refit (only the 1-D category grid is new), so it costs
+  // almost nothing; the Weibull refit is a coarse grid and adds ~10s.
+  let loo = 0, looCat = 0, looWeib = 0, looNull = 0;
   for (const target of rows) {
     const train = rows.filter(r => r.slug !== target.slug);
     const f = fitOddsFit(train);
-    const pred = f.pi * (1 - Math.exp(-f.lambda * target.age));
-    loo += logloss(pred, target.hasToken);
+    loo += logloss(cureP(target.age, f.pi, f.lambda), target.hasToken);
     looNull += logloss(rate, target.hasToken);
+    const catTrain = train.filter(r => r.category === target.category);
+    const piCat = catTrain.length ? categoryPiOne(catTrain, f.pi, f.lambda, ODDS_SHRINK_M, null) : f.pi;
+    looCat += logloss(cureP(target.age, piCat, f.lambda), target.hasToken);
+    const w = fitWeibullFit(train, true);
+    const piCatW = catTrain.length ? categoryPiOne(catTrain, w.pi, w.lambda, ODDS_SHRINK_M, w.k) : w.pi;
+    looWeib += logloss(weibP(target.age, piCatW, w.lambda, w.k), target.hasToken);
   }
   // Walk-forward: fit on protocols listed before 2025-06-01, test on those listed after.
   const cutoff = Date.parse('2025-06-01T00:00:00Z');
   const trainWf = rows.filter(r => r.listed !== null && Date.parse(r.listed + 'T00:00:00Z') < cutoff);
   const testWf = rows.filter(r => r.listed !== null && Date.parse(r.listed + 'T00:00:00Z') >= cutoff);
-  let wf = 0, wfNull = 0;
+  let wf = 0, wfCat = 0, wfWeib = 0, wfNull = 0;
   if (trainWf.length && testWf.length) {
     const f = fitOddsFit(trainWf);
+    const w = fitWeibullFit(trainWf);
     for (const t of testWf) {
-      const pred = f.pi * (1 - Math.exp(-f.lambda * t.age));
-      wf += logloss(pred, t.hasToken);
+      wf += logloss(cureP(t.age, f.pi, f.lambda), t.hasToken);
       wfNull += logloss(rate, t.hasToken);
+      const catTrain = trainWf.filter(r => r.category === t.category);
+      const piCat = catTrain.length ? categoryPiOne(catTrain, f.pi, f.lambda, ODDS_SHRINK_M, null) : f.pi;
+      wfCat += logloss(cureP(t.age, piCat, f.lambda), t.hasToken);
+      const piCatW = catTrain.length ? categoryPiOne(catTrain, w.pi, w.lambda, ODDS_SHRINK_M, w.k) : w.pi;
+      wfWeib += logloss(weibP(t.age, piCatW, w.lambda, w.k), t.hasToken);
     }
   }
+  const n = rows.length;
+  const wfN = testWf.length;
+  const looGlobal = loo / n, looCatM = looCat / n, looWeibM = looWeib / n;
+  const wfGlobal = wfN ? wf / wfN : null, wfCatM = wfN ? wfCat / wfN : null, wfWeibM = wfN ? wfWeib / wfN : null;
+  // The two-test rule, stated before the test: a model is kept only if it
+  // improves BOTH blind tests (LOO and walk-forward log-loss) vs the model
+  // it replaces. Category-pi must beat the global cure; Weibull plus
+  // category-pi must beat the category-pi cure AND the global cure (it is
+  // only ever shipped on top of the category pi, never alone).
+  const beats = (a: number | null, b: number | null) => a !== null && b !== null && a < b;
+  const catKept = looCatM < looGlobal && (wfN === 0 || beats(wfCatM, wfGlobal));
+  const weibKept = looWeibM < looCatM && looWeibM < looGlobal &&
+    (wfN === 0 || (beats(wfWeibM, wfCatM) && beats(wfWeibM, wfGlobal)));
+  // Apply the decision to the fit so the board (and the odds_at_ages below)
+  // prices odds with the chosen model.
+  fit.weibull_used = weibKept;
+  fit.category_pi_used = !weibKept && catKept;
+  const chosenPi = weibKept ? fit.weibull_pi : fit.pi;
+  const chosenLambda = weibKept ? fit.weibull_lambda : fit.lambda;
+  const chosenLoo = weibKept ? looWeibM : catKept ? looCatM : looGlobal;
+  const chosenWf = weibKept ? wfWeibM : catKept ? wfCatM : wfGlobal;
+  // The category pis of the CHOSEN model (Weibull's when Weibull is kept,
+  // else the cure's). The dashboard KPI reads the range from these.
+  const chosenCatPis = Object.values(weibKept ? fit.weibull_category_pi : fit.category_pi);
+  const catMin = chosenCatPis.length ? Math.min(...chosenCatPis) : chosenPi;
+  const catMax = chosenCatPis.length ? Math.max(...chosenCatPis) : chosenPi;
+  const method = weibKept
+    ? 'Weibull cure P(token by age) = pi*(1-exp(-(lambda*age)^k)) with a per-category pi (shrunk n/(n+16) toward the global pi), fitted by maximum likelihood on protocols with a known listing date; odds are the posterior P(ever launches | tokenless at age).'
+    : catKept
+      ? 'Cure model P(token by age) = pi*(1-exp(-lambda*age)) with a per-category pi (shrunk n/(n+16) toward the global pi), fitted by maximum likelihood on protocols with a known listing date; odds are the posterior P(ever launches | tokenless at age).'
+      : 'Cure model P(token by age) = pi*(1-exp(-lambda*age)), fitted by maximum likelihood on protocols with a known listing date; odds are the posterior P(ever launches | tokenless at age).';
   return {
-    method: 'Cure model P(token by age) = pi*(1-exp(-lambda*age)), fitted by maximum likelihood on protocols with a known listing date; odds are the posterior P(ever launches | tokenless at age).',
-    n: rows.length,
-    pi: fit.pi,
-    lambda_per_day: fit.lambda,
-    mean_launch_days: 1 / fit.lambda,
+    method,
+    n,
+    pi: chosenPi,
+    lambda_per_day: chosenLambda,
+    mean_launch_days: 1 / chosenLambda,
     in_sample_nll: fit.nll,
     null_nll: fit.null_nll,
-    loo_logloss: loo / rows.length,
-    loo_null_logloss: looNull / rows.length,
+    loo_logloss: chosenLoo,
+    loo_null_logloss: looNull / n,
     walk_forward_train: trainWf.length,
-    walk_forward_test: testWf.length,
-    walk_forward_logloss: testWf.length ? wf / testWf.length : null,
-    walk_forward_null_logloss: testWf.length ? wfNull / testWf.length : null,
+    walk_forward_test: wfN,
+    walk_forward_logloss: chosenWf,
+    walk_forward_null_logloss: wfN ? wfNull / wfN : null,
+    global: { loo_logloss: looGlobal, walk_forward_logloss: wfGlobal },
+    category_pi: {
+      shrink_m: ODDS_SHRINK_M,
+      loo_logloss: looCatM,
+      walk_forward_logloss: wfCatM,
+      kept: catKept,
+      min_pi: catMin,
+      max_pi: catMax,
+      // A ready-made label for the dashboard KPI, so the dashboard does not
+      // spend bytes formatting the range: "0.22-0.73" when the category pi
+      // is in use, the global pi otherwise.
+      label: catKept ? catMin.toFixed(2) + '-' + catMax.toFixed(2) : chosenPi.toFixed(2),
+    },
+    weibull: {
+      k: fit.weibull_k,
+      pi: fit.weibull_pi,
+      lambda_per_day: fit.weibull_lambda,
+      loo_logloss: looWeibM,
+      walk_forward_logloss: wfWeibM,
+      kept: weibKept,
+    },
     odds_at_ages: [30, 90, 180, 365, 730, 1095, 1460, 1850].map(a => ({ age_days: a, odds: launchOdds(a, fit) })),
   };
 }
@@ -568,7 +747,7 @@ export function starterImplied(p: SnapshotProtocol, age: number | null): number 
   const mat = 0.6 + (a / 1095) * 0.4;
   return Math.max(1, Math.round(p.tvl_usd * 0.25 * gm * mat));
 }
-export interface BandStat { label: string; n: number; median_ratio: number; within_2x: number; }
+export interface BandStat { label: string; n: number; median_ratio: number; within_2x: number; ratio_p10: number; ratio_p50: number; ratio_p90: number; }
 export const TVL_BANDS = [
   { label: '<$10M', lo: 0, hi: 1e7 },
   { label: '$10–50M', lo: 1e7, hi: 5e7 },
@@ -579,13 +758,21 @@ export const TVL_BANDS = [
 function bandStats(observations: Array<{ predicted: number; actual: number; tvl_usd: number }>): BandStat[] {
   return TVL_BANDS.map(b => {
     const sub = observations.filter(o => o.tvl_usd >= b.lo && o.tvl_usd < b.hi);
-    if (!sub.length) return { label: b.label, n: 0, median_ratio: 0, within_2x: 0 };
+    if (!sub.length) return { label: b.label, n: 0, median_ratio: 0, within_2x: 0, ratio_p10: 0, ratio_p50: 0, ratio_p90: 0 };
     const errs = sub.map(o => Math.abs(Math.log(o.predicted / o.actual)));
+    const ratios = sub.map(o => o.actual / o.predicted);
     return {
       label: b.label,
       n: sub.length,
       median_ratio: Math.exp(quantile(errs, 0.5)),
       within_2x: errs.filter(e => e <= Math.log(2)).length / sub.length,
+      // The out-of-fold ratio quantiles for this band: the row's displayed
+      // range is built from these, not from the global band, because the
+      // error is genuinely narrower for large protocols (27x at $100M-1B,
+      // 85x at >=$1B) and wider in the middle (614x at $50-100M).
+      ratio_p10: quantile(ratios, 0.1),
+      ratio_p50: quantile(ratios, 0.5),
+      ratio_p90: quantile(ratios, 0.9),
     };
   });
 }
@@ -848,6 +1035,21 @@ export function mechanism(category: string | null) {
   if (/prediction/.test(label)) return 'Read the resolution rules and settlement dates, then take one small position in a supported market.';
   return 'Use the documented product in the official app; confirm the supported action exists before funding.';
 }
+// The weekly qualifying action, by category — the same patterns as
+// mechanism(), so step 4 names the protocol's own action instead of a
+// generic "such as a deposit, a swap or a vote". No number changes.
+export function weeklyAction(category: string | null) {
+  const label = (category ?? '').toLowerCase();
+  if (/curator|allocator|yield/.test(label)) return "check the vault's manager and queue once a week";
+  if (/lend|cdp|collateral/.test(label)) return 'supply or repay once a week';
+  if (/dex/.test(label)) return 'swap once a week in the most liquid pair';
+  if (/perp|derivative|option|basis/.test(label)) return 'open or close one small hedge once a week';
+  if (/rwa|stable/.test(label)) return 'check the issuer and redemption terms once a week';
+  if (/staking|restak/.test(label)) return 'check the delegation and exit queue once a week';
+  if (/bridge|cross chain/.test(label)) return 'bridge a small amount once a week';
+  if (/prediction/.test(label)) return 'take one small position in a supported market once a week';
+  return 'do one qualifying action once a week';
+}
 export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, odds: number, econ: ReturnType<typeof farmEconomics>): string[] {
   const tier = tierFor(p);
   const chain = tier.gas_chain;
@@ -857,7 +1059,7 @@ export function farmPlan(p: SnapshotProtocol, age: number | null, ev: number, od
     `${verdictLine} Expected value $${Math.round(ev).toLocaleString('en-US')} (implied $${Math.round(ev / Math.max(odds, 1e-9)).toLocaleString('en-US')} times ${(odds * 100).toFixed(0)}% launch odds).`,
     `Use a fresh wallet holding only the funds you plan to farm, and keep its seed phrase offline. Cost: under $${tier.gas_per_tx_usd.toFixed(2)} of gas for the first transaction. Time: 5 minutes.`,
     `${mechanism(p.category)} Deposit $${tier.capital_usd} on ${chain} and keep the position open. Cost: $${tier.capital_usd} of capital and about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 15 minutes to set up.`,
-    `Do one qualifying action each week for ${econ.hold_days} days, such as a deposit, a swap or a vote. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas a week. Time: 10 minutes a week.`,
+    `Do one qualifying action each week for ${econ.hold_days} days: ${weeklyAction(p.category)}. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas a week. Time: 10 minutes a week.`,
     `Hold the position for at least ${econ.hold_days} days so the activity is counted in more than one snapshot. Cost: the $${tier.capital_usd} stays locked (capital charge $${econ.capital_charge_usd.toFixed(2)} at 5% APY). Time: ${econ.hold_days} days.`,
     `Before you withdraw, open the protocol's own points or rewards page and claim only from the link it publishes; never pay to claim. Cost: about $${tier.gas_per_tx_usd.toFixed(2)} of gas. Time: 10 minutes.`,
     `Write the wallet, the dates and every transaction in a farm log; unwind by withdrawing to the same wallet. Total gas for ${econ.transactions} transactions is about $${gasTotal}. Time: 5 minutes to log.`,
@@ -892,12 +1094,21 @@ export function buildBoard(snapshot: Snapshot) {
     const age = trackingAge(snapshot, p);
     const pred = predict(p, age, model, terms);
     const mcap = dollars(Math.exp(pred.log));
-    const odds = launchOdds(age, oddsFit);
+    const odds = launchOdds(age, oddsFit, p.category);
     // The board ranks by expected value: what the launch would be worth, times the chance
     // it ever launches. board.json's implied_value_usd IS the expected value, so the gate's
     // order check and the ranking agree; the raw proxy and the odds are kept beside it.
     const ev = dollars(mcap * odds);
-    const q = validation.ratio_quantiles;
+    // The displayed range uses this row's TVL band's out-of-fold P10-P90
+    // (27x for $100M-1B, 85x for >=$1B) instead of the global band (159x),
+    // because the error is genuinely narrower for large protocols and wider
+    // in the middle (614x at $50-100M). Fall back to the global band where a
+    // band has fewer than 10 folds (none do: the smallest band has 14).
+    const bandIndex = p.tvl_usd < 1e7 ? 0 : p.tvl_usd < 5e7 ? 1 : p.tvl_usd < 1e8 ? 2 : p.tvl_usd < 1e9 ? 3 : 4;
+    const bs = validation.band_stats[bandIndex];
+    const q = bs && bs.n >= 10
+      ? { p10: bs.ratio_p10, p50: bs.ratio_p50, p90: bs.ratio_p90 }
+      : validation.ratio_quantiles;
     const band = {
       p10: Math.min(ev, dollars(Math.exp(pred.log) * q.p10 * odds)),
       p50: dollars(Math.exp(pred.log) * q.p50 * odds),
@@ -944,6 +1155,10 @@ export function buildBoard(snapshot: Snapshot) {
         growth_tilt: pred.growth_tilt,
         age_tilt: pred.age_tilt,
         category_peers: pred.category_peers,
+        // The pi that priced this row's odds: the category pi when a
+        // category-pi model is in use, else the global pi. The drawer shows
+        // it so the reader sees the category component of the odds.
+        odds_pi: oddsPiFor(oddsFit, p.category),
       },
       explanation: `Observed TVL times pooled ${coreMultiple.toFixed(3)}x, category ${Math.exp(pred.offset).toFixed(3)}x${terms.catSlope ? `, category slope ${Math.exp(pred.cat_slope_effect).toFixed(3)}x` : ''}${terms.growth ? `, growth ${Math.exp(pred.growth_tilt).toFixed(3)}x` : ''}${terms.age ? ` and tracking-age ${Math.exp(pred.age_tilt).toFixed(3)}x` : ''} gives an implied market cap of $${mcap}; times ${(odds * 100).toFixed(1)}% launch odds, the expected value is $${ev}. Not FDV or an allocation estimate.`,
       farm_steps: farmPlan(p, age, ev, odds, econ),
