@@ -102,7 +102,7 @@ export interface Snapshot {
   protocols: SnapshotProtocol[];
   watchlist: string[];
 }
-export const MODEL_VERSION = 'Radar expected-value v12';
+export const MODEL_VERSION = 'Radar expected-value v13';
 export const SHRINK_K = 32;
 // Hinge knot for the size curve: log mcap = a + b*x + c*max(0, x - log knot),
 // x = log(TVL). The kink at $50M TVL is the measured pick (LOO 3.311 / WF

@@ -106,6 +106,7 @@
     odds: function (r) { return r.launch_odds; },
     mcap: function (r) { return r.implied_mcap_usd; },
     tvl: function (r) { return r.tvl_usd; },
+    age: function (r) { return r.age_days == null ? -1 : r.age_days; },
     verdict: function (r) { return { FARM: 0, THIN: 1, SKIP: 2 }[r.farm_verdict]; },
   };
   function sorted(list) {
@@ -246,6 +247,7 @@
     { key: 'odds', label: 'Launch odds', cls: 'num' },
     { key: 'mcap', label: 'Implied mcap', cls: 'num' },
     { key: 'tvl', label: 'TVL', cls: 'num' },
+    { key: 'age', label: 'Age', cls: 'num' },
     { key: 'verdict', label: 'Farm verdict' },
   ];
   function headCell(col) {
@@ -271,6 +273,7 @@
       el('td', { class: 'num', text: pct(r.launch_odds, 0) }),
       el('td', { class: 'num sub', text: money(r.implied_mcap_usd) }),
       el('td', { class: 'num', text: money(r.tvl_usd) }),
+      el('td', { class: 'num sub', text: age(r.age_days) }),
       el('td', null, el('span', { class: 'tag ' + vcls, text: r.farm_verdict }), ' ' + (r.farm_net_per_hour_usd >= 0 ? '+' : '') + '$' + r.farm_net_per_hour_usd.toFixed(2) + '/h')
     );
   }
@@ -288,7 +291,7 @@
     return el('section', { class: 'panel' },
       el('div', { class: 'table-head' },
         el('h2', { text: 'The board' }),
-        el('p', { class: 'sub', text: 'Ranked by expected value, high to low. Click a column to sort; shift-click adds a second key. Select a row for its odds, band, peers and farm plan.' })
+        el('p', { class: 'sub', text: 'Ranked by expected value, high to low. Click to sort; shift-click adds a key. Select a row for odds, band, peers and farm plan.' })
       ),
       el('div', { class: 'table-wrap' },
         el('table', { class: 'board' },
